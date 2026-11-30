@@ -43,7 +43,7 @@ require (
 	github.com/utxorpc/go-sdk v0.2.0
 	go.uber.org/automaxprocs v1.6.0
 	golang.org/x/image v0.48.0
-	golang.org/x/mod v0.42.0
+	golang.org/x/mod v0.43.0
 	golang.org/x/net v0.62.0
 	golang.org/x/oauth2 v0.37.0
 	golang.org/x/sys v0.50.0
