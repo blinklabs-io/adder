@@ -23,7 +23,7 @@ require (
 	github.com/eclipse/paho.golang v0.24.0
 	github.com/gen2brain/beeep v0.11.3
 	github.com/go-telegram/bot v1.28.0
-	github.com/gorilla/websocket v1.5.3
+	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4
 	github.com/inconshreveable/mousetrap v1.1.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/kelseyhightower/envconfig v1.4.0
