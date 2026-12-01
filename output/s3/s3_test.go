@@ -147,7 +147,9 @@ func TestS3StopCancelsBlockedUpload(t *testing.T) {
 
 func TestS3Configuration(t *testing.T) {
 	for _, v := range []map[string]any{
-		nil, {"region": "us-east-1"}, {"region": "us-east-1", "bucket": "bad/name"},
+		nil,
+		{"region": "us-east-1"},
+		{"region": "us-east-1", "bucket": "bad/name"},
 		{"region": "us-east-1", "bucket": "archive", "prefix": "../bad"},
 		{"region": "us-east-1", "bucket": "archive", "event-types": "unknown"},
 		{"region": "us-east-1", "bucket": "archive", "event-types": ""},
