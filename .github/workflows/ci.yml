@@ -12,22 +12,40 @@ on:
 
 jobs:
   go-test:
-    uses: blinklabs-io/shared-actions/.github/workflows/reuseable-go-test.yml@7328ad66dec3a12676f5a9d1948fa74946712613
+    uses: blinklabs-io/shared-actions/.github/workflows/reuseable-go-ci.yml@97950cff2d80bf9bb35bb7911ea68eebb547bb2a
+    permissions:
+      contents: read
     with:
+      analysis-go-version: 1.26.x
+      analysis-platform: ubuntu-26.04
+      build-flags: -tags=nodbus
+      build-packages: ./cmd/adder
+      check-format: true
+      check-mod-tidy: true
+      go-arches: '[""]'
       go-versions: '["1.26.x","1.27.x"]'
       golangci-cgo-enabled: true
-      golangci-platform: ubuntu-26.04
+      golangci-version: v2.15.0
+      govulncheck-version: v1.7.0
+      max-parallel: 2
+      module-directories: '["."]'
       nilaway-cgo-enabled: true
       nilaway-exclude-pkgs: github.com/go-gl/glfw
-      nilaway-include-pkgs: github.com/blinklabs-io/adder
-      nilaway-platform: ubuntu-26.04
+      nilaway-include-pkgs: github.com/${{ github.repository }}
+      nilaway-version: ad240b12fb4c370017eb413f0388c71f3be8722c
       platforms: '["ubuntu-26.04","windows-latest"]'
-      pre-test-command: make build
+      race-enabled: true
+      race-go-version: 1.27.x
+      race-platform: ubuntu-26.04
+      run-build: false
       run-golangci-lint: true
+      run-govulncheck: true
       run-nilaway: true
+      run-vet: true
       system-dependencies: libgl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev wayland-protocols
       test-env: LANG=en_US.UTF-8
       test-flags: -v -timeout 10m
+      verify-modules: true
       windows-test-packages: ./tray/setup/...
   publish:
     needs: [go-test]
