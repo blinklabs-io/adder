@@ -212,8 +212,10 @@ func TestSlackEventSelectionSkipsUnselectedEvents(t *testing.T) {
 		WithEventTypes(map[string]bool{event.TypeBlock: true}))
 	s.deliverEvent(context.Background(), rollbackEvent())
 	require.Zero(t, calls.Load())
-	s.deliverEvent(context.Background(), event.Event{Type: event.TypeBlock,
-		Context: event.BlockContext{BlockNumber: 1}, Payload: event.BlockEvent{BlockHash: "abc"}})
+	s.deliverEvent(context.Background(), event.Event{
+		Type:    event.TypeBlock,
+		Context: event.BlockContext{BlockNumber: 1}, Payload: event.BlockEvent{BlockHash: "abc"},
+	})
 	require.EqualValues(t, 1, calls.Load())
 }
 
