@@ -2,6 +2,8 @@
 name: "Docker CI"
 
 on:
+  push:
+    branches: [ci/dockerfile-validation-pilot-257]
   pull_request:
     branches:
       - main
