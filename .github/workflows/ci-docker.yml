@@ -7,6 +7,7 @@ on:
       - main
     paths:
       - Dockerfile
+      - .dockerignore
       - cmd/**
       - docs/**
       - internal/**
@@ -15,6 +16,7 @@ on:
 
 jobs:
   orchestrate:
-    uses: blinklabs-io/shared-actions/.github/workflows/reuseable-ci-docker-multiarch.yml@7328ad66dec3a12676f5a9d1948fa74946712613
+    uses: blinklabs-io/shared-actions/.github/workflows/reuseable-ci-docker-multiarch.yml@4ada2c7957ca5e1c73ded876b955000f057b8c57
     with:
+      check-dockerfile: true
       image-name: blinklabs-io/adder
