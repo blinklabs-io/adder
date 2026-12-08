@@ -13,8 +13,9 @@ entry, and an icon. Installing the CLI alone does not install GUI dependencies.
 
 Installation does not create configuration, enable a service, or start either
 binary. Launch Adder from the application menu to configure it. The tray retains
-its existing user service setup. Before removing the application, stop and
-unregister any service through the tray. Package removal leaves user settings,
+its existing user service setup. Before removing the application, run
+`systemctl --user stop adder.service` and `systemctl --user disable adder.service`
+if you registered its service. Package removal leaves user settings,
 logs, and user-created service definitions intact.
 
 Stable tags produce unsigned CI artifacts with checksums and GitHub provenance.
