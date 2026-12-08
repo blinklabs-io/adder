@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Adder
+Comment=Configure Cardano blockchain event streaming and notifications
+Exec=/usr/bin/adder-tray
+Icon=io.blinklabs.adder
+Terminal=false
+Categories=Network;Utility;
+StartupWMClass=io.blinklabs.adder.tray

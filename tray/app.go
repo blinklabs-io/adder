@@ -875,7 +875,7 @@ func (a *App) Shutdown() {
 		if eng := a.notifyEngine.Load(); eng != nil {
 			eng.Stop()
 		}
-		a.fyneApp.Quit()
+		fyne.Do(a.fyneApp.Quit)
 	})
 }
 
