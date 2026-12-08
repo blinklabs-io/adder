@@ -1,0 +1,24 @@
+{
+  "name": "adder-tray",
+  "arch": "${GOARCH}",
+  "platform": "linux",
+  "version": "${PACKAGE_VERSION}",
+  "release": "${PACKAGE_RELEASE}",
+  "section": "utils",
+  "priority": "optional",
+  "maintainer": "Blink Labs Software <support@blinklabs.io>",
+  "description": "Desktop tray and setup wizard for the Adder Cardano event streamer",
+  "homepage": "https://github.com/blinklabs-io/adder",
+  "license": "Apache-2.0",
+  "shared_library_dependencies": true,
+  "dependencies": {
+    "deb": ["adder (= ${PACKAGE_VERSION}-${PACKAGE_RELEASE})", "libgl1", "libx11-6", "libxcursor1", "libxrandr2", "libxinerama1", "libxi6", "libxxf86vm1", "libwayland-client0", "libwayland-cursor0", "libwayland-egl1", "libxkbcommon0", "dbus-user-session"],
+    "rpm": ["adder = ${PACKAGE_VERSION}-${PACKAGE_RELEASE}", "mesa-libGL", "libX11", "libXcursor", "libXrandr", "libXinerama", "libXi", "libXxf86vm", "libwayland-client", "libwayland-cursor", "libwayland-egl", "libxkbcommon", "dbus-daemon"]
+  },
+  "contents": [
+    {"src": "${BINARY_DIR}/adder-tray", "dst": "/usr/bin/adder-tray", "file_info": {"mode": 493}},
+    {"src": "${SOURCE_DIR}/LICENSE", "dst": "/usr/share/doc/adder-tray/copyright"},
+    {"src": "${SOURCE_DIR}/packaging/linux/io.blinklabs.adder.tray.desktop", "dst": "/usr/share/applications/io.blinklabs.adder.tray.desktop"},
+    {"src": "${SOURCE_DIR}/.github/assets/adder-logo-with-buffer.png", "dst": "/usr/share/pixmaps/io.blinklabs.adder.png"}
+  ]
+}

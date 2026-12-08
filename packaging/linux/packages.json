@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "build_command": ["make", "build", "build-tray"],
+  "binaries": ["adder", "adder-tray"],
+  "cli_binary": "adder",
+  "desktop_binary": "adder-tray",
+  "state_directories": [".config/adder", ".local/state/adder", ".config/systemd/user"],
+  "packages": ["packaging/linux/adder.json", "packaging/linux/adder-tray.json"]
+}
