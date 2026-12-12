@@ -16,7 +16,7 @@ on:
 
 jobs:
   orchestrate:
-    uses: blinklabs-io/shared-actions/.github/workflows/reuseable-ci-docker-multiarch.yml@4ada2c7957ca5e1c73ded876b955000f057b8c57
+    uses: blinklabs-io/shared-actions/.github/workflows/reuseable-ci-docker-multiarch.yml@162af5a88ddc3d3e693556e2574cd8b06859bd74
     with:
       check-dockerfile: true
       image-name: blinklabs-io/adder
