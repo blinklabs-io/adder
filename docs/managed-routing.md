@@ -2,9 +2,17 @@
 
 Managed mode gives one ChainSync input independent customer filter lanes and named output destinations. It is opt-in: ordinary Adder CLI and embedded pipelines retain their existing filters, output backpressure, configuration precedence and `/events` API.
 
-Start with the [five-customer live smoke script](managed-routing-smoke.md). Managed mode is selected with `--managed-config-dir`. Its other operator flags are `--managed-credentials-dir`, `--managed-log-dir`, `--managed-token-file`, `--managed-address` (default `127.0.0.1:8081`), `--managed-allow-hosts` and `--managed-allow-local-targets`. The last flag is an explicit exception for loopback test receivers. Network targets otherwise require HTTPS, an allowed hostname and public destination addresses. The configuration API binds only literal loopback addresses. Place any remote operator access behind a separately administered secure tunnel.
+Start with the [five-customer live smoke script](managed-routing-smoke.md). Select file-based routing with `--managed-config-dir`. Its other operator flags are `--managed-credentials-dir`, `--managed-log-dir`, `--managed-token-file`, `--managed-address` (default `127.0.0.1:8081`), `--managed-allow-hosts` and `--managed-allow-local-targets`. The last flag is an explicit exception for loopback test receivers. Network targets otherwise require HTTPS, an allowed hostname and public destination addresses. The configuration API binds only literal loopback addresses. Place any remote operator access behind a separately administered secure tunnel.
 
 The normal HTTP API and `/events` observer are not started in managed mode. Global filters are rejected. Use ChainSync with `intersect-tip=true`, `auto-reconnect=true`, no `state-path` and no explicit intersect point. Dingo and a public Cardano peer use the same input and route configuration. On process restart Adder starts at the then-current tip; events between runs can be lost. In-process reconnect can replay recent events or emit rollback. Neither the router nor its enabled plugins persist a delivery queue.
+
+## Leased workers
+
+Set `--cloud-api-origin` to an HTTPS origin and supply `ADDER_CLOUD_WORKER_TOKEN` through the process environment. Plain HTTP is limited to literal loopback addresses for tests. Omit the file configuration, credential and operator token flags. Keep the same ChainSync and destination restrictions.
+
+The worker registers at `POST /worker/v1/register`. It uses the returned worker ID and bearer token for `POST heartbeat`, `GET configuration` and `POST applied` under `/worker/v1/{id}/`. The configuration contains the manifest plus customer and credential maps keyed by filename. These stay in memory. An empty assignment is valid. Local log destinations use `--managed-log-dir` or a temporary directory removed on shutdown.
+
+Heartbeats run every five seconds, independently of reloads. A failed reload retains the previous configuration. A missed renewal retries while the lease is valid. On expiry the worker stops new delivery attempts and exits. A supervisor must restart it to register again. In-flight requests may still complete.
 
 ## Files and publication
 

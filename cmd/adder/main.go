@@ -151,6 +151,9 @@ func run(cmd *cobra.Command) error {
 	logger := logging.GetLogger()
 	slog.SetDefault(logger)
 
+	if cloudAPIOrigin != "" {
+		return runCloudManaged(resolved)
+	}
 	if managedOptions.ConfigDir != "" {
 		return runManaged(resolved)
 	}

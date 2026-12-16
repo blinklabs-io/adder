@@ -105,6 +105,9 @@ func (r *Router) prepareDestination(ctx context.Context, customer string, spec p
 			return f, nil
 		})
 		p.SetProcessingObserver(observer)
+		if r.cloud != nil {
+			p.SetWriteGuard(r.cloud.canDeliver)
+		}
 	case *webhook.WebhookOutput:
 		interval := time.Duration(spec.config.IntervalMS) * time.Millisecond
 		group, err := r.acquireGroup(spec.config.LimitGroup, interval)
@@ -266,7 +269,7 @@ func (d *destination) process(s submission, errorsCh *<-chan error) {
 		return true
 	}
 	d.mu.Lock()
-	if d.revoked || d.ctx.Err() != nil {
+	if d.revoked || d.ctx.Err() != nil || (d.router.cloud != nil && !d.router.cloud.canDeliver()) {
 		d.mu.Unlock()
 		d.drop(s, true)
 		return

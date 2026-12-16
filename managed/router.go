@@ -98,6 +98,7 @@ type Router struct {
 
 	stopping atomic.Bool
 	plugin.Base
+	cloud          *cloudWorker
 	options        Options
 	mu             sync.Mutex
 	reload         chan struct{}

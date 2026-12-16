@@ -1,0 +1,304 @@
+// Copyright 2026 Blink Labs Software
+// SPDX-License-Identifier: Apache-2.0
+
+package managed
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestCloudRenewsLeaseDuringSlowReload(t *testing.T) {
+	const workerID = "8acb0ed7a6a6788912345678ccab4291"
+	const lease = 8 * time.Second
+	firstRenewalEnds := make(chan time.Time, 1)
+	transientFailure := make(chan struct{})
+	recovered := make(chan struct{})
+	applied := make(chan struct{})
+	var heartbeats atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reply := cloudLeaseResponse{Generation: 1, LeaseMS: lease.Milliseconds()}
+		switch r.URL.Path {
+		case "/worker/v1/register":
+			reply.ID, reply.Token = workerID, "test-token"
+			_ = json.NewEncoder(w).Encode(reply)
+		case "/worker/v1/" + workerID + "/heartbeat":
+			reply.Generation = 2
+			switch heartbeats.Add(1) {
+			case 1:
+				firstRenewalEnds <- time.Now().Add(lease)
+			case 2:
+				close(transientFailure)
+				http.Error(w, "temporary outage", http.StatusServiceUnavailable)
+				return
+			case 3:
+				close(recovered)
+			}
+			_ = json.NewEncoder(w).Encode(reply)
+		case "/worker/v1/" + workerID + "/configuration":
+			generation := uint64(1)
+			if heartbeats.Load() != 0 {
+				generation = 2
+			}
+			_ = json.NewEncoder(w).Encode(cloudConfiguration{Manifest: Manifest{Generation: generation}})
+		case "/worker/v1/" + workerID + "/applied":
+			var ack struct{ Generation uint64 }
+			if err := json.NewDecoder(r.Body).Decode(&ack); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if ack.Generation == 2 {
+				close(applied)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	entered := make(chan *Router, 1)
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	stopped := make(chan error, 1)
+	go func() {
+		stopped <- RunCloud(ctx, CloudOptions{APIOrigin: server.URL, EnrollmentToken: "test-enrollment-token-is-long-enough"},
+			Options{ReloadTimeout: 18 * time.Second}, func(ctx context.Context, router *Router) (func() error, error) {
+				if err := router.StartContext(ctx); err != nil {
+					return nil, err
+				}
+				router.beforeSwitch = func() {
+					entered <- router
+					<-release
+				}
+				return router.Stop, nil
+			})
+	}()
+	defer func() {
+		cancel()
+		unblock()
+		select {
+		case err := <-stopped:
+			if err != nil && !t.Failed() {
+				t.Errorf("worker stopped with error: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("worker did not stop")
+		}
+	}()
+
+	var router *Router
+	select {
+	case router = <-entered:
+	case <-time.After(8 * time.Second):
+		t.Fatal("test did not reach the configuration reload")
+	}
+	oldDeadline := <-firstRenewalEnds
+	select {
+	case <-transientFailure:
+	case <-time.After(time.Until(oldDeadline)):
+		t.Fatal("heartbeat stalled during reload, through the previous lease deadline")
+	}
+	select {
+	case <-recovered:
+	case <-time.After(time.Until(oldDeadline)):
+		t.Fatal("transient heartbeat failure did not recover before lease expiry")
+	}
+	timer := time.NewTimer(time.Until(oldDeadline.Add(100 * time.Millisecond)))
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-applied:
+		t.Fatal("reload applied before the test released it")
+	}
+	if !router.cloud.canDeliver() {
+		t.Fatal("worker lost its lease despite successful heartbeat during reload")
+	}
+	unblock()
+	select {
+	case <-applied:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never acknowledged the completed reload")
+	}
+}
+
+func TestCloudStopsAfterUnrenewedLease(t *testing.T) {
+	const workerID = "8acb0ed7a6a6788912345678ccab4291"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/worker/v1/register":
+			_ = json.NewEncoder(w).Encode(cloudLeaseResponse{ID: workerID, Token: "test-token", Generation: 1, LeaseMS: 750})
+		case "/worker/v1/" + workerID + "/configuration":
+			_ = json.NewEncoder(w).Encode(cloudConfiguration{Manifest: Manifest{Generation: 1}})
+		case "/worker/v1/" + workerID + "/applied":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.Error(w, "temporary outage", http.StatusServiceUnavailable)
+		}
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	var canDeliver func() bool
+	err := RunCloud(ctx, CloudOptions{APIOrigin: server.URL, EnrollmentToken: "test-enrollment-token-is-long-enough"},
+		Options{}, func(ctx context.Context, router *Router) (func() error, error) {
+			canDeliver = router.cloud.canDeliver
+			return router.Stop, router.StartContext(ctx)
+		})
+	if !errors.Is(err, errCloudLeaseEnded) || canDeliver == nil || canDeliver() {
+		t.Fatalf("worker did not stop delivery at lease expiry: %v", err)
+	}
+}
+
+func TestCloudValidatesOriginAndEnrollment(t *testing.T) {
+	const token = "enrollment-token-for-local-tests-only"
+	for _, origin := range []string{
+		"http://example.org", "https://user@example.org", "https://example.org/path",
+		"https://example.org?", "https://example.org#fragment", "",
+	} {
+		if _, err := newCloudClient(CloudOptions{APIOrigin: origin, EnrollmentToken: token}); err == nil {
+			t.Errorf("accepted invalid origin %q", origin)
+		}
+	}
+	if _, err := newCloudClient(CloudOptions{APIOrigin: "https://example.org"}); err == nil {
+		t.Error("accepted missing enrollment token")
+	}
+}
+
+func TestCloudAssignmentRoutesToWebhook(t *testing.T) {
+	const (
+		enrollment = "enrollment-token-for-local-tests-only"
+		id         = "0123456789abcdef0123456789abcdef"
+		base       = "/worker/v1/" + id
+	)
+	delivered := make(chan string, 1)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Error("worker credentials forwarded to destination")
+		}
+		var body struct{ Payload struct{ BlockHash string } }
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		select {
+		case delivered <- body.Payload.BlockHash:
+		default:
+			t.Error("unexpected delivery")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer receiver.Close()
+	customer := localCustomer("alice")
+	customer.Destinations = []Destination{{
+		ID: "remote", Plugin: "webhook", Options: map[string]string{"format": "adder"},
+		Credentials: map[string]CredentialRef{"url": {File: "hook.json", Version: 1}},
+		LimitGroup:  receiver.Listener.Addr().String(), IntervalMS: 1,
+	}}
+	bundle := map[string]any{
+		"manifest":    Manifest{Generation: 1, Customers: []CustomerRef{{ID: customer.ID, Revision: 1, File: "alice.json"}}},
+		"customers":   map[string]Customer{"alice.json": customer},
+		"credentials": map[string]credential{"hook.json": {CustomerID: customer.ID, Version: 1, Value: receiver.URL}},
+	}
+	applied := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		want := "Bearer assigned"
+		if r.URL.Path == "/worker/v1/register" {
+			want = "Bearer " + enrollment
+		}
+		if r.Header.Get("Authorization") != want {
+			t.Error("unexpected bearer token")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "POST /worker/v1/register":
+			_ = json.NewEncoder(w).Encode(cloudLeaseResponse{ID: id, Token: "assigned", Generation: 1, LeaseMS: 20000})
+		case "GET " + base + "/configuration":
+			_ = json.NewEncoder(w).Encode(bundle)
+		case "POST " + base + "/applied":
+			var ack struct {
+				Generation int
+				Rejected   bool
+			}
+			if err := json.NewDecoder(r.Body).Decode(&ack); err != nil || ack.Generation != 1 || ack.Rejected {
+				t.Error("worker failed to acknowledge the assignment")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+			select {
+			case applied <- struct{}{}:
+			default:
+				t.Error("duplicate acknowledgement")
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ready := make(chan *Router, 1)
+	stopped := make(chan error, 1)
+	go func() {
+		stopped <- RunCloud(ctx, CloudOptions{APIOrigin: server.URL, EnrollmentToken: enrollment},
+			Options{AllowLocalTargets: true, AllowedHosts: []string{"127.0.0.1"}},
+			func(ctx context.Context, router *Router) (func() error, error) {
+				if err := router.StartContext(ctx); err != nil {
+					return nil, err
+				}
+				ready <- router
+				return router.Stop, nil
+			})
+	}()
+	select {
+	case <-applied:
+	case err := <-stopped:
+		t.Fatalf("worker stopped before applying configuration: %v", err)
+	case <-ctx.Done():
+		t.Fatal("configuration not applied")
+	}
+	router := <-ready
+	router.dispatch(block("synthetic"))
+	select {
+	case got := <-delivered:
+		if got != "synthetic" {
+			t.Errorf("unexpected block %q", got)
+		}
+	case <-ctx.Done():
+		t.Error("no delivery")
+	}
+	cancel()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not stop")
+	}
+}
+
+func TestCloudBundleRejectsMissingAndOversizedSecrets(t *testing.T) {
+	w := new(cloudWorker)
+	w.bundle.Store(&cloudConfiguration{
+		Customers:   map[string]json.RawMessage{"other.json": json.RawMessage("{}")},
+		Credentials: map[string]json.RawMessage{"hook.json": json.RawMessage("{}")},
+	})
+	for _, name := range []string{"other.json", "absent.json", "hook.json", "../hook.json"} {
+		if _, err := w.read(name, true, 1); err == nil {
+			t.Errorf("accepted invalid credential %q", name)
+		}
+	}
+}

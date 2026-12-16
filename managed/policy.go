@@ -367,10 +367,16 @@ func (t *limitedTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	if err := t.router.allowedURL(req.URL); err != nil {
 		return nil, err
 	}
+	if t.router.cloud != nil && !t.router.cloud.canDeliver() {
+		return nil, errors.New("delivery lease expired")
+	}
 	if err := t.wait(req.Context()); err != nil {
 		return nil, err
 	}
 	// Provider quota waits do not spend the actual HTTP attempt's deadline.
+	if t.router.cloud != nil && !t.router.cloud.canDeliver() {
+		return nil, errors.New("delivery lease expired")
+	}
 	ctx, cancel := context.WithTimeout(req.Context(), 5*time.Second)
 	response, err := t.base.RoundTrip(req.Clone(ctx))
 	if err != nil {
