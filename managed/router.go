@@ -140,8 +140,10 @@ func (r *Router) StartContext(ctx context.Context) error {
 		if r.cleanupPending() {
 			return errCleanupPending
 		}
-		if err := r.startDiagnostics(ctx); err != nil {
-			return err
+		if r.cloud == nil {
+			if err := r.startDiagnostics(ctx); err != nil {
+				return err
+			}
 		}
 		r.stopping.Store(false)
 		r.mu.Lock()
@@ -256,7 +258,7 @@ func (r *Router) diagnostic(level slog.Level, message string, attrs ...slog.Attr
 	}
 }
 
-func (r *Router) stopDiagnostics() {
+func (r *Router) stopDiagnostics(ctx context.Context) {
 	r.diagnosticMu.Lock()
 	if r.diagnostics != nil {
 		close(r.diagnostics)
@@ -269,7 +271,7 @@ func (r *Router) stopDiagnostics() {
 	}
 	select {
 	case <-done:
-	case <-r.runCtx.Done():
+	case <-ctx.Done():
 		// An arbitrary sink cannot be interrupted. Its one worker can finish the
 		// closed, bounded metadata queue later; restart waits for that cleanup.
 	}
@@ -480,7 +482,9 @@ func (r *Router) beginCleanup() (<-chan struct{}, context.Context) {
 			delete(r.groups, authority)
 		}
 		r.groupMu.Unlock()
-		r.stopDiagnostics()
+		if r.cloud == nil {
+			r.stopDiagnostics(r.runCtx)
+		}
 		for _, lane := range lanes {
 			lane.active.release()
 		}

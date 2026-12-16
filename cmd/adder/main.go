@@ -135,8 +135,10 @@ func run(cmd *cobra.Command) error {
 	if err != nil {
 		return fmt.Errorf("failed to resolve plugin config: %w", err)
 	}
-	if err := validateNotificationInput(resolved, cfg.Input, cfg.Output); err != nil {
-		return err
+	if cloudAPIOrigin == "" {
+		if err := validateNotificationInput(resolved, cfg.Input, cfg.Output); err != nil {
+			return err
+		}
 	}
 
 	logOptions, err := resolved.Options(plugin.PluginTypeOutput, "log")

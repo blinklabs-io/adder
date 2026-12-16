@@ -223,7 +223,13 @@ func decode(data []byte, dest any) error {
 
 func (r *Router) loadManifest() (Manifest, [32]byte, error) {
 	var m Manifest
-	data, err := r.readConfig("manifest.json", false)
+	var data []byte
+	var err error
+	if r.cloud == nil {
+		data, err = r.readConfig("manifest.json", false)
+	} else {
+		data, err = r.cloud.manifest(r.options.MaxFileSize)
+	}
 	if err != nil {
 		return m, [32]byte{}, err
 	}

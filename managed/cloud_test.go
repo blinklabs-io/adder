@@ -7,8 +7,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,7 +19,7 @@ import (
 
 func TestCloudRenewsLeaseDuringSlowReload(t *testing.T) {
 	const workerID = "8acb0ed7a6a6788912345678ccab4291"
-	const lease = 8 * time.Second
+	const lease = 2 * time.Second
 	firstRenewalEnds := make(chan time.Time, 1)
 	transientFailure := make(chan struct{})
 	recovered := make(chan struct{})
@@ -49,12 +51,17 @@ func TestCloudRenewsLeaseDuringSlowReload(t *testing.T) {
 			}
 			_ = json.NewEncoder(w).Encode(cloudConfiguration{Manifest: Manifest{Generation: generation}})
 		case "/worker/v1/" + workerID + "/applied":
-			var ack struct{ Generation uint64 }
+			var ack struct {
+				Generation uint64
+				Rejected   bool
+			}
 			if err := json.NewDecoder(r.Body).Decode(&ack); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			if ack.Generation == 2 {
+			if ack.Rejected {
+				t.Errorf("worker rejected generation %d", ack.Generation)
+			} else if ack.Generation == 2 {
 				close(applied)
 			}
 			w.WriteHeader(http.StatusNoContent)
@@ -127,6 +134,9 @@ func TestCloudRenewsLeaseDuringSlowReload(t *testing.T) {
 	unblock()
 	select {
 	case <-applied:
+		if generation := router.Status().AppliedGeneration; generation != 2 {
+			t.Fatalf("applied generation %d, want 2", generation)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("worker never acknowledged the completed reload")
 	}
@@ -206,8 +216,8 @@ func TestCloudAssignmentRoutesToWebhook(t *testing.T) {
 		LimitGroup:  receiver.Listener.Addr().String(), IntervalMS: 1,
 	}}
 	bundle := map[string]any{
-		"manifest":    Manifest{Generation: 1, Customers: []CustomerRef{{ID: customer.ID, Revision: 1, File: "alice.json"}}},
-		"customers":   map[string]Customer{"alice.json": customer},
+		"manifest":    Manifest{Generation: 1, Customers: []CustomerRef{{ID: customer.ID, Revision: 1, File: "manifest.json"}}},
+		"customers":   map[string]Customer{"manifest.json": customer},
 		"credentials": map[string]credential{"hook.json": {CustomerID: customer.ID, Version: 1, Value: receiver.URL}},
 	}
 	applied := make(chan struct{}, 1)
@@ -299,6 +309,141 @@ func TestCloudBundleRejectsMissingAndOversizedSecrets(t *testing.T) {
 	for _, name := range []string{"other.json", "absent.json", "hook.json", "../hook.json"} {
 		if _, err := w.read(name, true, 1); err == nil {
 			t.Errorf("accepted invalid credential %q", name)
+		}
+	}
+}
+
+func TestCloudRegistrationDenied(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	err := RunCloud(ctx, CloudOptions{APIOrigin: server.URL, EnrollmentToken: "test-enrollment-token-is-long-enough"},
+		Options{}, func(context.Context, *Router) (func() error, error) {
+			t.Fatal("unexpected worker start")
+			return nil, nil
+		})
+	if !errors.Is(err, cloudStatusError(http.StatusUnauthorized)) {
+		t.Fatalf("expected registration denial, got %v", err)
+	}
+	for _, status := range []cloudStatusError{http.StatusConflict, http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		if !status.retryable() {
+			t.Errorf("%v should be retried", status)
+		}
+	}
+}
+
+func TestCloudSupersededAtCutover(t *testing.T) {
+	r, err := New(Options{LogDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.cloud = &cloudWorker{ctx: t.Context(), until: time.Now().Add(time.Minute)}
+	r.cloud.bundle.Store(&cloudConfiguration{Manifest: Manifest{Generation: 1}})
+	if err := r.StartContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := r.Stop(); err != nil {
+			t.Error(err)
+		}
+	}()
+	customer, err := json.Marshal(localCustomer("alice"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.cloud.bundle.Store(&cloudConfiguration{
+		Manifest:  Manifest{Generation: 2, Customers: []CustomerRef{{ID: "alice", Revision: 1, File: "alice.json"}}},
+		Customers: map[string]json.RawMessage{"alice.json": customer},
+	})
+	r.beforeSwitch = func() { r.cloud.desired.Store(3) }
+	if _, err := r.ReloadAll(t.Context(), 2); !errors.Is(err, errCloudSuperseded) {
+		t.Fatalf("superseded assignment was not discarded: %v", err)
+	}
+	if status := r.Status(); status.AppliedGeneration != 1 || len(status.Customers) != 0 {
+		t.Fatal("stale assignment became active")
+	}
+}
+
+func TestCloudExpiryIsTerminal(t *testing.T) {
+	w := &cloudWorker{ctx: t.Context(), until: time.Now().Add(-time.Second)}
+	if w.canDeliver() {
+		t.Fatal("expired worker can deliver")
+	}
+	if err := w.renew(time.Now().Add(time.Minute)); !errors.Is(err, errCloudLeaseEnded) || w.canDeliver() {
+		t.Fatal("late heartbeat reopened an expired lease")
+	}
+}
+
+func TestCloudQuotaWaitStopsWithLease(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r := &Router{cloud: &cloudWorker{ctx: ctx, until: time.Now().Add(time.Minute)}}
+	transport := r.transport(&limitGroup{next: time.Now().Add(time.Minute)})
+	done := make(chan error, 1)
+	go func() { done <- transport.wait(t.Context()) }()
+	awaitDiagnosticSignal(t, transport.changed, "quota wait")
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("quota wait: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("quota wait survived lease cancellation")
+	}
+}
+
+func TestCloudBlockedDiagnosticsDoNotDelayShutdown(t *testing.T) {
+	sink := newHeldDiagnosticSink(&diagnosticCapture{changed: make(chan struct{}, 1)})
+	defer sink.free()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- RunCloud(ctx, CloudOptions{APIOrigin: server.URL, EnrollmentToken: "test-enrollment-token-is-long-enough"},
+			Options{Logger: slog.New(slog.NewTextHandler(sink, nil))}, func(context.Context, *Router) (func() error, error) { return nil, nil })
+	}()
+	awaitDiagnosticSignal(t, sink.entered, "blocked registration diagnostic")
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker shutdown blocked on diagnostics")
+	}
+}
+
+func TestCloudResponseLimitsAndConflicts(t *testing.T) {
+	body := `{"manifest":{"generation":1}}` + strings.Repeat(" ", 8<<20)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/configuration") {
+			_, _ = w.Write([]byte(body))
+			return
+		}
+		w.WriteHeader(http.StatusConflict)
+	}))
+	defer server.Close()
+	client := cloudClient{origin: server.URL, client: server.Client(), bundleLimit: int64(len(body))}
+	for _, delta := range []int64{0, 1} {
+		client.bundleLimit = int64(len(body)) - delta
+		err := client.request(t.Context(), http.MethodGet, "id/configuration", "token", nil, &cloudConfiguration{})
+		if (err == nil) != (delta == 0) {
+			t.Fatalf("bundle size boundary %d: %v", delta, err)
+		}
+	}
+	for _, path := range []string{"id/applied", "id/heartbeat"} {
+		err := client.request(t.Context(), http.MethodPost, path, "token", nil, nil)
+		if err == nil || errors.Is(err, errCloudLeaseEnded) != (path == "id/heartbeat") {
+			t.Errorf("unexpected conflict handling on %s: %v", path, err)
 		}
 	}
 }

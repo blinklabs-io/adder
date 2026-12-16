@@ -174,7 +174,7 @@ func TestManagedRemovedRouteRetainsProviderPause(t *testing.T) {
 	group := next.transport.group
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
 	defer cancel()
-	require.ErrorIs(t, group.wait(ctx), context.DeadlineExceeded, "re-adding a route cannot bypass its provider's pause")
+	require.ErrorIs(t, group.wait(ctx, nil), context.DeadlineExceeded, "re-adding a route cannot bypass its provider's pause")
 	require.NoError(t, r.Stop())
 	require.Zero(t, r.memory.Load())
 	require.Zero(t, r.capacity.Load())

@@ -8,11 +8,11 @@ The normal HTTP API and `/events` observer are not started in managed mode. Glob
 
 ## Leased workers
 
-Set `--cloud-api-origin` to an HTTPS origin and supply `ADDER_CLOUD_WORKER_TOKEN` through the process environment. Plain HTTP is limited to literal loopback addresses for tests. Omit the file configuration, credential and operator token flags. Keep the same ChainSync and destination restrictions.
+Set `--cloud-api-origin` to an HTTPS origin and supply `ADDER_CLOUD_WORKER_TOKEN` through the process environment. Plain HTTP is limited to literal loopback addresses for tests. Keep the default output and omit the file configuration, credential and operator token flags. Assignments select the destinations. Keep the same ChainSync and destination restrictions.
 
 The worker registers at `POST /worker/v1/register`. It uses the returned worker ID and bearer token for `POST heartbeat`, `GET configuration` and `POST applied` under `/worker/v1/{id}/`. The configuration contains the manifest plus customer and credential maps keyed by filename. These stay in memory. An empty assignment is valid. Local log destinations use `--managed-log-dir` or a temporary directory removed on shutdown.
 
-Heartbeats run every five seconds, independently of reloads. A failed reload retains the previous configuration. A missed renewal retries while the lease is valid. On expiry the worker stops new delivery attempts and exits. A supervisor must restart it to register again. In-flight requests may still complete.
+Heartbeats run independently of reloads, every five seconds or halfway through the remaining lease if sooner. The worker discards superseded assignments before switching routes. A failed reload retains the previous configuration. A missed renewal retries while the lease is valid. On expiry the worker stops new delivery attempts and exits. A supervisor must restart it to register again. In-flight requests may still complete.
 
 ## Files and publication
 

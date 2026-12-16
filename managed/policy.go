@@ -275,7 +275,7 @@ func (r *Router) pruneGroups() {
 	}
 }
 
-func (g *limitGroup) wait(ctx context.Context) error {
+func (g *limitGroup) wait(ctx context.Context, leaseDone <-chan struct{}) error {
 	for {
 		g.mu.Lock()
 		now := time.Now()
@@ -292,6 +292,9 @@ func (g *limitGroup) wait(ctx context.Context) error {
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
+		case <-leaseDone:
+			timer.Stop()
+			return context.Canceled
 		case <-timer.C:
 		}
 	}
@@ -333,11 +336,15 @@ func (t *limitedTransport) quotaTime() (time.Duration, bool) {
 }
 
 func (t *limitedTransport) wait(ctx context.Context) error {
+	var leaseDone <-chan struct{}
+	if t.router.cloud != nil {
+		leaseDone = t.router.cloud.ctx.Done()
+	}
 	t.waitMu.Lock()
 	t.waitStarted = time.Now()
 	t.waitMu.Unlock()
 	t.notifyWait()
-	err := t.group.wait(ctx)
+	err := t.group.wait(ctx, leaseDone)
 	t.waitMu.Lock()
 	t.waited += time.Since(t.waitStarted)
 	t.waitStarted = time.Time{}

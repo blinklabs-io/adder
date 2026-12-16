@@ -219,6 +219,17 @@ func (r *Router) reloadConfig(parent context.Context, id string, expected uint64
 		r.mu.Unlock()
 		return result, errStopped
 	}
+	// Heartbeats publish the desired generation under the same lock as dispatch.
+	if r.cloud != nil {
+		if !r.cloud.canDeliver() {
+			r.mu.Unlock()
+			return result, errCloudLeaseEnded
+		}
+		if manifest.Generation < r.cloud.desired.Load() {
+			r.mu.Unlock()
+			return result, errCloudSuperseded
+		}
+	}
 	r.groupMu.Lock()
 	for authority, interval := range intervals {
 		if group := r.groups[authority]; group != nil {

@@ -17,19 +17,21 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
 
 const (
-	cloudHeartbeat      = 5 * time.Second
-	cloudHeartbeatRetry = time.Second
-	cloudMaxResponse    = 8 << 20
+	cloudHeartbeat          = 5 * time.Second
+	cloudHeartbeatRetry     = time.Second
+	cloudMaxControlResponse = 64 << 10
 )
 
 var (
 	cloudWorkerID      = regexp.MustCompile(`^[a-f0-9]{32}$`)
 	errCloudLeaseEnded = errors.New("cloud worker lease ended")
+	errCloudSuperseded = errors.New("cloud assignment superseded")
 )
 
 // CloudOptions defines the API enrollment endpoint independently of output policy.
@@ -50,9 +52,22 @@ type cloudConfiguration struct {
 	Customers   map[string]json.RawMessage `json:"customers"`
 	Credentials map[string]json.RawMessage `json:"credentials"`
 }
+
+type cloudStatusError int
+
+func (s cloudStatusError) Error() string {
+	return fmt.Sprintf("worker control request returned HTTP %d", s)
+}
+
+func (s cloudStatusError) retryable() bool {
+	return s >= 500 || s == http.StatusRequestTimeout || s == http.StatusConflict ||
+		s == http.StatusTooEarly || s == http.StatusTooManyRequests
+}
+
 type cloudClient struct {
-	origin string
-	client *http.Client
+	bundleLimit int64
+	origin      string
+	client      *http.Client
 }
 
 func newCloudClient(opt CloudOptions) (cloudClient, error) {
@@ -95,18 +110,22 @@ func (c cloudClient) request(ctx context.Context, method, path, token string, bo
 		return err
 	}
 	defer res.Body.Close()
-	// A configuration conflict on acknowledgement can also mean the generation advanced.
+	// A 409 on /applied can mean the generation advanced. Only heartbeat and configuration conflicts fence the worker.
 	if res.StatusCode == http.StatusConflict && (strings.HasSuffix(path, "/heartbeat") || strings.HasSuffix(path, "/configuration")) {
 		return errCloudLeaseEnded
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return fmt.Errorf("worker control request returned HTTP %d", res.StatusCode)
+		return cloudStatusError(res.StatusCode)
 	}
 	if response == nil {
 		return nil
 	}
-	data, err := io.ReadAll(io.LimitReader(res.Body, cloudMaxResponse+1))
-	if err != nil || len(data) > cloudMaxResponse {
+	limit := int64(cloudMaxControlResponse)
+	if _, ok := response.(*cloudConfiguration); ok {
+		limit = c.bundleLimit
+	}
+	data, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	if err != nil || int64(len(data)) > limit {
 		return errors.New("invalid worker response size")
 	}
 	return decode(data, response)
@@ -115,8 +134,45 @@ func (c cloudClient) request(ctx context.Context, method, path, token string, bo
 // A bundle is immutable while the router validates and switches generations.
 // The worker never falls back to local files for missing credentials.
 type cloudWorker struct {
-	bundle     atomic.Pointer[cloudConfiguration]
-	canDeliver func() bool
+	bundle  atomic.Pointer[cloudConfiguration]
+	ctx     context.Context
+	desired atomic.Uint64
+	leaseMu sync.Mutex
+	until   time.Time
+}
+
+func (w *cloudWorker) canDeliver() bool {
+	w.leaseMu.Lock()
+	defer w.leaseMu.Unlock()
+	if w.ctx.Err() != nil || !time.Now().Before(w.until) {
+		w.until = time.Time{}
+		return false
+	}
+	return true
+}
+
+func (w *cloudWorker) renew(until time.Time) error {
+	w.leaseMu.Lock()
+	defer w.leaseMu.Unlock()
+	now := time.Now()
+	if w.ctx.Err() != nil || !now.Before(w.until) || !now.Before(until) {
+		w.until = time.Time{}
+		return errCloudLeaseEnded
+	}
+	w.until = until
+	return nil
+}
+
+func (w *cloudWorker) manifest(limit int64) ([]byte, error) {
+	cfg := w.bundle.Load()
+	if cfg == nil {
+		return nil, errors.New("missing worker configuration")
+	}
+	data, err := json.Marshal(cfg.Manifest)
+	if err != nil || int64(len(data)) > limit {
+		return nil, errors.New("invalid or oversized worker manifest")
+	}
+	return data, nil
 }
 
 func (w *cloudWorker) read(name string, secret bool, limit int64) ([]byte, error) {
@@ -124,18 +180,9 @@ func (w *cloudWorker) read(name string, secret bool, limit int64) ([]byte, error
 	if cfg == nil || !basename.MatchString(name) {
 		return nil, errors.New("invalid worker configuration reference")
 	}
-	var data []byte
-	switch {
-	case secret:
+	data := cfg.Customers[name]
+	if secret {
 		data = cfg.Credentials[name]
-	case name == "manifest.json":
-		var err error
-		data, err = json.Marshal(cfg.Manifest)
-		if err != nil {
-			return nil, err
-		}
-	default:
-		data = cfg.Customers[name]
 	}
 	if len(data) == 0 || int64(len(data)) > limit {
 		return nil, errors.New("missing or oversized worker configuration")
@@ -155,11 +202,15 @@ func cloudLeaseDeadline(from time.Time, leaseMS int64) (time.Time, error) {
 	return until, nil
 }
 
-func (c cloudClient) maintainLease(ctx context.Context, path, token string, deadline *atomic.Pointer[time.Time],
-	logger *slog.Logger, observe func(uint64),
+func heartbeatDelay(delay time.Duration, until time.Time) time.Duration {
+	return min(delay, time.Until(until)/2)
+}
+
+func (c cloudClient) maintainLease(ctx context.Context, path, token string, until time.Time,
+	router *Router, observe func(uint64),
 ) error {
 	delay := cloudHeartbeat
-	timer := time.NewTimer(min(delay, time.Until(*deadline.Load())))
+	timer := time.NewTimer(heartbeatDelay(delay, until))
 	defer timer.Stop()
 	for {
 		select {
@@ -167,7 +218,6 @@ func (c cloudClient) maintainLease(ctx context.Context, path, token string, dead
 			return context.Cause(ctx)
 		case <-timer.C:
 		}
-		until := *deadline.Load()
 		attempt := time.Now()
 		if !attempt.Before(until) {
 			return errCloudLeaseEnded
@@ -184,17 +234,20 @@ func (c cloudClient) maintainLease(ctx context.Context, path, token string, dead
 			return errCloudLeaseEnded
 		}
 		if err != nil {
-			logger.Warn("Adder Cloud heartbeat failed", "error", err)
-			delay = cloudHeartbeatRetry
+			router.diagnostic(slog.LevelWarn, "Adder Cloud heartbeat failed", slog.String("error", err.Error()))
+			// Bound retries as the remaining time approaches zero.
+			delay = max(10*time.Millisecond, heartbeatDelay(cloudHeartbeatRetry, until))
 		} else {
 			nextDeadline, err := cloudLeaseDeadline(attempt, next.LeaseMS)
 			if err != nil {
 				return err
 			}
-			deadline.Store(&nextDeadline)
+			if err := router.cloud.renew(nextDeadline); err != nil {
+				return err
+			}
 			until = nextDeadline
 			observe(next.Generation)
-			delay = cloudHeartbeat - time.Since(attempt)
+			delay = heartbeatDelay(cloudHeartbeat-time.Since(attempt), until)
 		}
 		timer.Reset(min(delay, time.Until(until)))
 	}
@@ -220,17 +273,22 @@ func RunCloud(ctx context.Context, opt CloudOptions, options Options, start func
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	var deadline atomic.Pointer[time.Time]
-	worker := &cloudWorker{}
-	worker.canDeliver = func() bool {
-		until := deadline.Load()
-		return ctx.Err() == nil && until != nil && time.Now().Before(*until)
-	}
+	worker := &cloudWorker{ctx: ctx}
 	router, err := New(options)
 	if err != nil {
 		return err
 	}
 	router.cloud = worker
+	// Mirror the loader's eightfold reservation for decoded data plus one manifest.
+	client.bundleLimit = router.options.MaxRetainedSize/8 + router.options.MaxFileSize
+	// Registration and renewals must remain responsive even when the log sink blocks.
+	if err := router.startDiagnostics(ctx); err != nil {
+		return err
+	}
+	defer func() {
+		cancel(nil)
+		router.stopDiagnostics(ctx)
+	}()
 	var registration cloudLeaseResponse
 	var attempt time.Time
 	for {
@@ -240,7 +298,11 @@ func RunCloud(ctx context.Context, opt CloudOptions, options Options, start func
 		if err == nil {
 			break
 		}
-		router.options.Logger.Warn("Adder Cloud registration pending", "error", err)
+		var status cloudStatusError
+		if errors.As(err, &status) && !status.retryable() {
+			return err
+		}
+		router.diagnostic(slog.LevelWarn, "Adder Cloud registration pending", slog.String("error", err.Error()))
 		retry := time.NewTimer(cloudHeartbeat)
 		select {
 		case <-ctx.Done():
@@ -256,14 +318,15 @@ func RunCloud(ctx context.Context, opt CloudOptions, options Options, start func
 	if err != nil {
 		return err
 	}
-	deadline.Store(&initialDeadline)
-	var desired atomic.Uint64
+	worker.until = initialDeadline
 	// A wakeup represents the latest desired generation, even if several arrived during apply.
 	refresh := make(chan struct{}, 1)
 	observe := func(generation uint64) {
-		if generation > desired.Load() {
-			desired.Store(generation)
+		router.mu.Lock()
+		if generation > worker.desired.Load() {
+			worker.desired.Store(generation)
 		}
+		router.mu.Unlock()
 		select {
 		case refresh <- struct{}{}:
 		default:
@@ -274,9 +337,9 @@ func RunCloud(ctx context.Context, opt CloudOptions, options Options, start func
 	heartbeatDone := make(chan struct{})
 	go func() {
 		defer close(heartbeatDone)
-		cancel(client.maintainLease(ctx, path+"heartbeat", registration.Token, &deadline, router.options.Logger, observe))
+		cancel(client.maintainLease(ctx, path+"heartbeat", registration.Token, initialDeadline, router, observe))
 	}()
-	router.options.Logger.Info("Adder Cloud worker registered", "worker_id", registration.ID)
+	router.diagnostic(slog.LevelInfo, "Adder Cloud worker registered", slog.String("worker_id", registration.ID))
 	var applied, acknowledged uint64
 	var shutdown func() error
 	apply := func(target uint64) error {
@@ -288,8 +351,8 @@ func RunCloud(ctx context.Context, opt CloudOptions, options Options, start func
 			if !worker.canDeliver() {
 				return errCloudLeaseEnded
 			}
-			if cfg.Manifest.Generation < desired.Load() {
-				return errors.New("stale worker bundle")
+			if cfg.Manifest.Generation < worker.desired.Load() {
+				return errCloudSuperseded
 			}
 			worker.bundle.Store(&cfg)
 			defer worker.bundle.Store(nil)
@@ -298,6 +361,9 @@ func RunCloud(ctx context.Context, opt CloudOptions, options Options, start func
 				shutdown, applyErr = start(ctx, router)
 			} else {
 				_, applyErr = router.ReloadAll(ctx, cfg.Manifest.Generation)
+			}
+			if errors.Is(applyErr, errCloudSuperseded) || errors.Is(applyErr, errCloudLeaseEnded) {
+				return applyErr
 			}
 			if applyErr != nil {
 				_ = client.request(ctx, http.MethodPost, path+"applied", registration.Token,
@@ -311,14 +377,13 @@ func RunCloud(ctx context.Context, opt CloudOptions, options Options, start func
 				return err
 			}
 			acknowledged = applied
-			router.options.Logger.Info("Adder Cloud configuration applied", "worker_id", registration.ID, "generation", applied)
+			router.diagnostic(slog.LevelInfo, "Adder Cloud configuration applied", slog.String("worker_id", registration.ID), slog.Uint64("generation", applied))
 		}
 		return nil
 	}
 	defer func() {
 		cancel(nil)
 		<-heartbeatDone
-		deadline.Store(nil)
 		if shutdown != nil {
 			err = errors.Join(err, shutdown())
 		}
@@ -334,12 +399,12 @@ func RunCloud(ctx context.Context, opt CloudOptions, options Options, start func
 			if ctx.Err() != nil {
 				continue
 			}
-			if err := apply(desired.Load()); err != nil {
+			if err := apply(worker.desired.Load()); err != nil {
 				if errors.Is(err, errCloudLeaseEnded) {
 					cancel(err)
 					continue
 				}
-				router.options.Logger.Warn("Adder Cloud configuration pending", "error", err)
+				router.diagnostic(slog.LevelWarn, "Adder Cloud configuration pending", slog.String("error", err.Error()))
 			}
 		}
 	}
