@@ -13,6 +13,6 @@ permissions:
 
 jobs:
   orchestrate:
-    uses: blinklabs-io/shared-actions/.github/workflows/reuseable-release-dispatch.yml@7328ad66dec3a12676f5a9d1948fa74946712613
+    uses: blinklabs-io/shared-actions/.github/workflows/reuseable-release-dispatch.yml@d90d0eef9c2d00ecac430e1b184ac2993ac768fb
     secrets:
       token: ${{ secrets.ORG_PROJECT_PAT }}
