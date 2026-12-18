@@ -58,3 +58,18 @@ func TestManagedTokenRequiresRestrictedRegularFile(t *testing.T) {
 	_, err = managedToken(dir)
 	require.Error(t, err)
 }
+
+func TestCloudRejectsLocalConfigurationBeforeEnrollment(t *testing.T) {
+	previous := cfg
+	cfg = config.New()
+	t.Cleanup(func() { cfg = previous })
+	resolved, err := plugin.ResolveConfig(map[string]map[string]map[string]any{
+		"input": {"chainsync": {"network": "", "address": "", "socket-path": ""}},
+	}, nil, func(string) (string, bool) { return "", false })
+	require.NoError(t, err)
+	require.ErrorContains(t, runCloudManaged(resolved), "network, address, or socket-path is required")
+	for _, output := range []string{"notify-json", "webhook"} {
+		cfg.Output = output
+		require.ErrorContains(t, runCloudManaged(resolved), "assignments select destinations")
+	}
+}

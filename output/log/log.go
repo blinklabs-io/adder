@@ -40,6 +40,7 @@ type LogOutput struct {
 	level     slog.Level
 	openFile  func() (*os.File, error)
 	processed func()
+	canWrite  func() bool
 }
 
 func New(options ...LogOptionFunc) *LogOutput {
@@ -95,7 +96,7 @@ func (l *LogOutput) start(ctx context.Context) error {
 	in := l.Input()
 	l.Go(func() {
 		for evt := range in {
-			if l.level > slog.LevelInfo {
+			if l.level > slog.LevelInfo || (l.canWrite != nil && !l.canWrite()) {
 				if l.processed != nil {
 					l.processed()
 				}
@@ -205,6 +206,9 @@ func (l *LogOutput) writeJSON(evt event.Event) {
 	if l.file != nil {
 		out = l.file
 	}
+	if l.canWrite != nil && !l.canWrite() {
+		return
+	}
 	if _, err := out.Write(append(data, '\n')); err != nil {
 		if l.processed != nil {
 			l.TrySendError(errors.New("log write failed"))
@@ -249,3 +253,6 @@ func (l *LogOutput) SetFileOpener(open func() (*os.File, error)) { l.openFile = 
 // SetProcessingObserver observes completion of event processing, not durable
 // persistence. Configure before Start; the callback must not block or call Stop.
 func (l *LogOutput) SetProcessingObserver(observer func()) { l.processed = observer }
+
+// SetWriteGuard checks ownership before writing a managed log event. Configure before Start.
+func (l *LogOutput) SetWriteGuard(guard func() bool) { l.canWrite = guard }

@@ -170,6 +170,17 @@ var (
 	basename   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
 )
 
+func (r *Router) readConfig(name string, secret bool) ([]byte, error) {
+	if r.cloud != nil {
+		return r.cloud.read(name, secret, r.options.MaxFileSize)
+	}
+	dir := r.options.ConfigDir
+	if secret {
+		dir = r.options.CredentialsDir
+	}
+	return readFile(dir, name, r.options.MaxFileSize, secret)
+}
+
 func readFile(dir, name string, limit int64, secret bool) ([]byte, error) {
 	if !basename.MatchString(name) {
 		return nil, errors.New("invalid file basename")
@@ -212,7 +223,13 @@ func decode(data []byte, dest any) error {
 
 func (r *Router) loadManifest() (Manifest, [32]byte, error) {
 	var m Manifest
-	data, err := readFile(r.options.ConfigDir, "manifest.json", r.options.MaxFileSize, false)
+	var data []byte
+	var err error
+	if r.cloud == nil {
+		data, err = r.readConfig("manifest.json", false)
+	} else {
+		data, err = r.cloud.manifest(r.options.MaxFileSize)
+	}
 	if err != nil {
 		return m, [32]byte{}, err
 	}
@@ -220,7 +237,7 @@ func (r *Router) loadManifest() (Manifest, [32]byte, error) {
 	if err = decode(data, &m); err != nil {
 		return m, digest, err
 	}
-	if m.Generation == 0 || len(m.Customers) == 0 || len(m.Customers) > r.options.MaxCustomers {
+	if m.Generation == 0 || (r.cloud == nil && len(m.Customers) == 0) || len(m.Customers) > r.options.MaxCustomers {
 		return m, digest, errors.New("invalid manifest generation or customer count")
 	}
 	ids := map[string]bool{}
@@ -252,7 +269,7 @@ func (b *preparationBudget) reserve(weight int64) error {
 func (b *preparationBudget) release() { b.router.releaseMemory(b.held) }
 
 func (r *Router) loadCustomer(ref CustomerRef, budget *preparationBudget) (*preparedCustomer, error) {
-	data, err := readFile(r.options.ConfigDir, ref.File, r.options.MaxFileSize, false)
+	data, err := r.readConfig(ref.File, false)
 	if err != nil {
 		return nil, err
 	}
@@ -303,7 +320,7 @@ func (r *Router) loadCustomer(ref CustomerRef, budget *preparationBudget) (*prep
 			}
 			cached, exists := credentials[ref]
 			if !exists {
-				b, err := readFile(r.options.CredentialsDir, ref.File, r.options.MaxFileSize, true)
+				b, err := r.readConfig(ref.File, true)
 				if err != nil {
 					return nil, err
 				}
