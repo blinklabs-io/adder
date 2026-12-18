@@ -210,6 +210,7 @@ func (c cloudClient) maintainLease(ctx context.Context, path, token string, unti
 	router *Router, observe func(uint64),
 ) error {
 	delay := cloudHeartbeat
+	retrying := false
 	timer := time.NewTimer(heartbeatDelay(delay, until))
 	defer timer.Stop()
 	for {
@@ -235,9 +236,14 @@ func (c cloudClient) maintainLease(ctx context.Context, path, token string, unti
 		}
 		if err != nil {
 			router.diagnostic(slog.LevelWarn, "Adder Cloud heartbeat failed", slog.String("error", err.Error()))
-			// Bound retries as the remaining time approaches zero.
-			delay = max(10*time.Millisecond, heartbeatDelay(cloudHeartbeatRetry, until))
+			// Leave room for one retry on short leases. Bound subsequent retries.
+			delay = heartbeatDelay(cloudHeartbeatRetry, until)
+			if retrying {
+				delay = max(10*time.Millisecond, delay)
+			}
+			retrying = true
 		} else {
+			retrying = false
 			nextDeadline, err := cloudLeaseDeadline(attempt, next.LeaseMS)
 			if err != nil {
 				return err

@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -14,8 +16,64 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
+
+type heartbeatTransport func(*http.Request) (*http.Response, error)
+
+func (rt heartbeatTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return rt(req)
+}
+
+// Use virtual time so even a 1 ms lease has deterministic network timing.
+func TestCloudHeartbeatRetriesBeforeExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for ms := int64(1); ms <= 20000; ms++ {
+			testHeartbeatRetry(t, ms, false)
+		}
+		testHeartbeatRetry(t, 20, true)
+	})
+}
+
+func testHeartbeatRetry(t *testing.T, ms int64, outage bool) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	until := time.Now().Add(time.Duration(ms) * time.Millisecond)
+	router := &Router{cloud: &cloudWorker{ctx: ctx, until: until}}
+	attempts, renewals := 0, 0
+	transport := heartbeatTransport(func(req *http.Request) (*http.Response, error) {
+		if err := req.Context().Err(); err != nil {
+			return nil, err
+		}
+		attempts++
+		status := http.StatusOK
+		if outage || attempts%2 == 1 {
+			status = http.StatusServiceUnavailable
+		}
+		body := fmt.Sprintf(`{"generation":1,"lease_ms":%d}`, ms)
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	client := cloudClient{origin: "https://worker.invalid", client: &http.Client{Transport: transport}}
+	err := client.maintainLease(ctx, "test/heartbeat", "token", until, router, func(uint64) {
+		renewals++
+		if renewals == 2 {
+			cancel()
+		}
+	})
+	if outage {
+		if attempts != 2 || !errors.Is(err, errCloudLeaseEnded) || router.cloud.canDeliver() {
+			t.Fatalf("persistent outage: attempts=%d err=%v", attempts, err)
+		}
+		return
+	}
+	if attempts != 4 || renewals != 2 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("%d ms lease: attempts=%d renewals=%d err=%v", ms, attempts, renewals, err)
+	}
+}
 
 func TestCloudRenewsLeaseDuringSlowReload(t *testing.T) {
 	const workerID = "8acb0ed7a6a6788912345678ccab4291"
@@ -187,13 +245,24 @@ func TestCloudValidatesOriginAndEnrollment(t *testing.T) {
 }
 
 func TestCloudAssignmentRoutesToWebhook(t *testing.T) {
+	for _, mode := range []string{"success", "stalled", "rate-limited"} {
+		t.Run(mode, func(t *testing.T) {
+			testCloudWebhook(t, mode)
+		})
+	}
+}
+
+func testCloudWebhook(t *testing.T, mode string) {
 	const (
 		enrollment = "enrollment-token-for-local-tests-only"
 		id         = "0123456789abcdef0123456789abcdef"
 		base       = "/worker/v1/" + id
 	)
 	delivered := make(chan string, 1)
+	unblock := make(chan struct{})
+	var calls atomic.Int32
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
 		if r.Header.Get("Authorization") != "" {
 			t.Error("worker credentials forwarded to destination")
 		}
@@ -206,9 +275,21 @@ func TestCloudAssignmentRoutesToWebhook(t *testing.T) {
 		default:
 			t.Error("unexpected delivery")
 		}
-		w.WriteHeader(http.StatusNoContent)
+		switch mode {
+		case "stalled":
+			select {
+			case <-r.Context().Done():
+			case <-unblock:
+			}
+		case "rate-limited":
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
 	}))
 	defer receiver.Close()
+	defer close(unblock)
 	customer := localCustomer("alice")
 	customer.Destinations = []Destination{{
 		ID: "remote", Plugin: "webhook", Options: map[string]string{"format": "adder"},
@@ -289,14 +370,38 @@ func TestCloudAssignmentRoutesToWebhook(t *testing.T) {
 	case <-ctx.Done():
 		t.Error("no delivery")
 	}
+	if mode == "rate-limited" {
+		router.mu.Lock()
+		var transport *limitedTransport
+		if lane := router.lanes["alice"]; lane != nil && lane.active != nil {
+			if dest := lane.active.destinations["remote"]; dest != nil {
+				transport = dest.transport
+			}
+		}
+		router.mu.Unlock()
+		if transport == nil {
+			t.Fatal("missing webhook transport")
+			return
+		}
+		require.Eventually(t, func() bool {
+			_, waiting := transport.quotaTime()
+			return waiting
+		}, 3*time.Second, time.Millisecond, "did not observe Retry-After")
+	}
+	if mode != "success" {
+		router.dispatch(block("queued"))
+	}
 	cancel()
 	select {
 	case err := <-stopped:
 		if err != nil {
 			t.Error(err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Second):
 		t.Fatal("worker did not stop")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected one webhook request, got %d", got)
 	}
 }
 
