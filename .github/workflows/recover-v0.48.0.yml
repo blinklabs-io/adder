@@ -1,0 +1,176 @@
+name: Recover Adder v0.48.0
+
+on: workflow_dispatch
+
+concurrency:
+  group: recover-adder-v0.48.0
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  MSI: adder-v0.48.0-windows-arm64.msi
+
+jobs:
+  preflight:
+    if: github.repository == 'blinklabs-io/adder' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      # GitHub restricts draft releases to callers with push access.
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the original tag, draft and six assets before signing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          grep -Fxq '    uses: blinklabs-io/shared-actions/.github/workflows/reuseable-publish-desktop.yml@749987913d70d9ee83ab7ad50b84304dbfcec9b8' .github/workflows/ci.yml
+          python3 scripts/check_v0480.py
+
+  installer:
+    needs: preflight
+    runs-on: windows-11-arm
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+    outputs:
+      digest: ${{ steps.digest.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: 0aea5322e6778445381677745c6dc50d1bf2c51c
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          cache: false
+          go-version: '1.26.12'
+      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
+        id: msys
+        with:
+          install: mingw-w64-clang-aarch64-clang
+          msystem: CLANGARM64
+          update: true
+      - name: Build ARM64 CLI and tray from the release commit
+        shell: pwsh
+        env:
+          GOARCH: arm64
+          GOOS: windows
+          MSYS2_ARM64_LOC: ${{ steps.msys.outputs.msys2-location }}
+          VERSION: v0.48.0
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((git rev-parse HEAD) -ne '0aea5322e6778445381677745c6dc50d1bf2c51c') { throw 'Unexpected source' }
+          $bin = Join-Path $env:MSYS2_ARM64_LOC 'clangarm64\bin'
+          $env:PATH = "$bin;$env:PATH"
+          $env:CC = "$bin\clang.exe"
+          $env:CXX = "$bin\clang++.exe"
+          make build
+          make build-tray
+          dotnet tool install --global wix --version 4.0.5
+          "$env:USERPROFILE\.dotnet\tools" >> $env:GITHUB_PATH
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          credentials_json: ${{ secrets.CERTIFICATE_SA_CREDENTIALS }}
+      - name: Sign and verify both payloads
+        uses: blinklabs-io/shared-actions/sign-windows@749987913d70d9ee83ab7ad50b84304dbfcec9b8 # shared-actions #27
+        with:
+          application-name: Adder
+          certificate-chain: ${{ secrets.CERTIFICATE_CHAIN }}
+          files: |
+            adder.exe
+            adder-tray.exe
+          key-name: ${{ secrets.CERTIFICATE_KEY_NAME }}
+          keystore: ${{ secrets.CERTIFICATE_KEYSTORE }}
+          store-type: ${{ secrets.CERTIFICATE_STORE_TYPE || 'GOOGLECLOUD' }}
+      - name: Package signed payloads
+        shell: pwsh
+        env:
+          ADDER_EXE: ${{ github.workspace }}\adder.exe
+          ADDER_TRAY_EXE: ${{ github.workspace }}\adder-tray.exe
+          ARCH: arm64
+          VERSION: v0.48.0
+        run: |
+          foreach ($file in $env:ADDER_EXE, $env:ADDER_TRAY_EXE) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing signed payload: $file" }
+          }
+          pwsh ./packaging/windows/build-msi.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Move-Item -LiteralPath dist/adder-0.48.0-windows-arm64.msi -Destination $env:MSI
+      - name: Sign and verify installer and timestamp
+        uses: blinklabs-io/shared-actions/sign-windows@749987913d70d9ee83ab7ad50b84304dbfcec9b8 # shared-actions #27
+        with:
+          application-name: Adder
+          certificate-chain: ${{ secrets.CERTIFICATE_CHAIN }}
+          files: ${{ env.MSI }}
+          key-name: ${{ secrets.CERTIFICATE_KEY_NAME }}
+          keystore: ${{ secrets.CERTIFICATE_KEYSTORE }}
+          store-type: ${{ secrets.CERTIFICATE_STORE_TYPE || 'GOOGLECLOUD' }}
+      - name: Verify the installer with Windows SDK
+        id: digest
+        shell: pwsh
+        run: |
+          $tool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\arm64\signtool.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$tool) {
+            $tool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+              Sort-Object FullName -Descending | Select-Object -First 1
+          }
+          if (!$tool) { throw 'Missing signtool' }
+          & $tool.FullName verify /pa /all /v $env:MSI
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "sha256=$((Get-FileHash $env:MSI -Algorithm SHA256).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ env.MSI }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          if-no-files-found: error
+          name: signed-arm64
+          path: ${{ env.MSI }}
+          retention-days: 2
+
+  publish:
+    needs: installer
+    runs-on: ubuntu-24.04
+    permissions:
+      attestations: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-arm64
+          path: incoming
+      - name: Complete only the original draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA256: ${{ needs.installer.outputs.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]
+          echo "$SHA256  incoming/$MSI" | sha256sum --check
+          gh attestation verify "incoming/$MSI" --repo blinklabs-io/adder \
+            --signer-workflow blinklabs-io/adder/.github/workflows/recover-v0.48.0.yml \
+            --source-ref refs/heads/main --source-digest "$GITHUB_SHA"
+          state=$(python3 scripts/check_v0480.py resume)
+          if [[ "$state" == missing ]]; then
+            curl --fail --silent --show-error --output /dev/null \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \
+              --data-binary "@incoming/$MSI" \
+              "https://uploads.github.com/repos/blinklabs-io/adder/releases/488371571/assets?name=$MSI"
+          fi
+          python3 scripts/check_v0480.py complete
+          gh api -X PATCH repos/blinklabs-io/adder/releases/488371571 -F draft=false --silent
+          python3 scripts/check_v0480.py published
