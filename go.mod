@@ -38,7 +38,7 @@ require (
 	github.com/swaggo/swag v1.16.6
 	github.com/twmb/franz-go v1.22.4
 	github.com/twmb/franz-go/pkg/kfake v0.0.0-20261109062748-d6ea02a174bc
-	github.com/twmb/franz-go/pkg/kmsg v1.15.2
+	github.com/twmb/franz-go/pkg/kmsg v1.15.3
 	github.com/utxorpc/go-codegen v0.19.2
 	github.com/utxorpc/go-sdk v0.2.0
 	go.uber.org/automaxprocs v1.6.0
