@@ -9,6 +9,7 @@ import sys
 
 COMMIT = "0aea5322e6778445381677745c6dc50d1bf2c51c"
 MSI = "adder-v0.48.0-windows-arm64.msi"
+NOTES_SHA256 = "a2506562e6cd19db28c923618cfbf0c6261c792a089bd35ca0d01f5e56314316"
 RELEASE = 488371571
 TAG = "v0.48.0"
 ORIGINAL = {
@@ -54,57 +55,83 @@ def inventory(stage):
         or tag["object"]["sha"] != COMMIT
     ):
         raise SystemExit("Unexpected release tag")
-    draft = stage != "published"
+    draft = release["draft"]
     if (
         release["id"] != RELEASE
         or release["tag_name"] != TAG
+        or release["name"] != TAG
+        or release["target_commitish"] != "main"
+        or hashlib.sha256(release["body"].encode()).hexdigest() != NOTES_SHA256
         or release["prerelease"] is not False
-        or release["draft"] is not draft
+        or not isinstance(draft, bool)
+        or (stage in ("preflight", "complete") and not draft)
+        or (stage == "published" and draft)
         or (draft and release["immutable"] is not False)
     ):
         raise SystemExit("Unexpected release state")
 
     assets = {a["name"]: a for a in release["assets"]}
-    expected = dict(ORIGINAL)
-    if stage != "preflight":
+    if len(assets) != len(release["assets"]) or assets.keys() - {MSI} != ORIGINAL.keys():
+        raise SystemExit("Unexpected asset list")
+    for name, (asset_id, digest) in ORIGINAL.items():
+        verify_asset(assets[name], digest, asset_id)
+
+    installer = assets.get(MSI)
+    if (
+        installer and draft and installer["state"] == "starter"
+        and installer["size"] == 0 and not installer.get("digest")
+    ):
+        raise SystemExit(
+            f"Interrupted upload of {MSI}. Once uploads stop, have a maintainer "
+            f"confirm asset {installer['id']} is still an empty starter on draft "
+            f"{RELEASE}, remove only that placeholder, then retry the failed job."
+        )
+    if stage == "preflight":
+        if installer:
+            raise SystemExit("Installer already exists. Retry the failed publish job.")
+    else:
         digest = os.environ["SHA256"]
         if not re.fullmatch("[0-9a-f]{64}", digest):
             raise SystemExit("Invalid installer digest")
-        # A failed publish job can resume only with the same signed artifact.
-        if MSI in assets:
-            expected[MSI] = (assets[MSI]["id"], "sha256:" + digest)
-        elif stage != "resume":
+        if installer:
+            verify_asset(installer, "sha256:" + digest)
+        elif stage != "resume" or not draft:
             raise SystemExit("Missing Windows ARM64 installer")
-    if len(assets) != len(release["assets"]) or assets.keys() != expected.keys():
-        raise SystemExit("Unexpected asset list")
-    for name, asset in assets.items():
-        if (
-            asset["state"] != "uploaded"
-            or asset["size"] <= 0
-            or (asset["id"], asset["digest"]) != expected[name]
-        ):
-            raise SystemExit(f"Unexpected asset: {name}")
-    return assets
+    # Download counters can change between reads.
+    return draft, {name: (a["id"], a["digest"], a["size"]) for name, a in assets.items()}
+
+
+def verify_asset(asset, digest, original_id=None):
+    if (
+        asset["state"] != "uploaded"
+        or asset["size"] <= 0
+        or (original_id is not None and asset["id"] != original_id)
+        or asset["digest"] != digest
+    ):
+        raise SystemExit(f"Unexpected asset: {asset['name']}")
 
 
 def check(stage):
-    assets = inventory(stage)
+    draft, assets = inventory(stage)
+    if stage == "preflight":
+        return
+    if stage == "resume" and draft:
+        return "present" if MSI in assets else "missing"
+    for name, (asset_id, digest, size) in assets.items():
+        data = api(f"releases/assets/{asset_id}", "-H", "Accept: application/octet-stream")
+        if len(data) != size or "sha256:" + hashlib.sha256(data).hexdigest() != digest:
+            raise SystemExit(f"Checksum mismatch: {name}")
+    # Re-read the tag and inventory after the slow downloads, including on retries.
+    if inventory(stage) != (draft, assets):
+        raise SystemExit("Release assets changed during verification")
     if stage == "resume":
-        print("present" if MSI in assets else "missing")
-    elif stage == "complete":
-        for name, asset in assets.items():
-            data = api(
-                f"releases/assets/{asset['id']}", "-H", "Accept: application/octet-stream"
-            )
-            if "sha256:" + hashlib.sha256(data).hexdigest() != asset["digest"]:
-                raise SystemExit(f"Checksum mismatch: {name}")
-        # Downloads take time. Recheck the tag and draft immediately before publish.
-        if inventory(stage)[MSI]["id"] != assets[MSI]["id"]:
-            raise SystemExit("Release assets changed during verification")
+        return "published"
 
 
 if __name__ == "__main__":
     stage = sys.argv[1] if len(sys.argv) == 2 else "preflight"
     if len(sys.argv) > 2 or stage not in {"preflight", "resume", "complete", "published"}:
         raise SystemExit("Unknown recovery stage")
-    check(stage)
+    result = check(stage)
+    if stage == "resume":
+        print(result)
