@@ -1,0 +1,84 @@
+// Copyright 2026 Blink Labs Software
+// SPDX-License-Identifier: Apache-2.0
+
+package market
+
+import (
+	"testing"
+	"time"
+
+	"github.com/blinklabs-io/adder/event"
+	"github.com/stretchr/testify/require"
+)
+
+func TestOriginValidation(t *testing.T) {
+	for _, origin := range []string{"http://shai.example", "https://user@shai.example", "https://shai.example/api", "https://shai.example?key=1", "https://shai.example#fragment", "ws://127.0.0.1"} {
+		_, err := NewFeed(origin)
+		require.Error(t, err, origin)
+	}
+	remote, err := NewFeed("https://shai.example/")
+	require.NoError(t, err)
+	require.Equal(t, "wss://shai.example/ws/prices", remote.wsURL)
+}
+
+func TestCrossingBoundaries(t *testing.T) {
+	for _, direction := range []string{"above", "below"} {
+		match, err := Compile(event.TypePriceThreshold, Rule{Pair: "ADA/USD", Direction: direction, Threshold: "0.45"})
+		require.NoError(t, err)
+		crossed := func(previous, current int64) bool {
+			return match(event.Event{Type: event.TypePriceThreshold, Payload: event.MarketAlert{Pair: "ADA/USD", PreviousMicros: previous, ValueMicros: current}})
+		}
+		const threshold = 450000
+		step := int64(1)
+		if direction == "below" {
+			step = -1
+		}
+		require.False(t, crossed(threshold-step, threshold))
+		require.True(t, crossed(threshold, threshold+step))
+		require.False(t, crossed(threshold+step, threshold+2*step))
+		require.False(t, crossed(threshold+step, threshold-step))
+	}
+}
+
+func TestSpreadAfterFees(t *testing.T) {
+	buy := pool{Protocol: "minswap-v2", ID: "buy", FeeNum: 9970, FeeDenom: 10000}
+	buy.AssetX.Amount = 8000000000000
+	buy.AssetY.Amount = 20000000000000
+	buy.AssetY.Class.Name = []byte("NIGHT")
+	sell := buy
+	sell.Protocol = "sundaeswap-v3"
+	sell.ID = "sell"
+	sell.AssetX.Amount = 10000000000000
+	sell.AssetX, sell.AssetY = sell.AssetY, sell.AssetX
+	result := map[string]observation{}
+	modelSpreads(result, "NIGHT/ADA", buy, sell)
+	require.Len(t, result, 3)
+	obs := result["NIGHT/ADA/minswap-v2/1000"]
+	require.Equal(t, "23.692209", obs.payload.Value)
+	require.Equal(t, "236.922095", obs.payload.NetADA)
+	require.Equal(t, "5.28", obs.payload.FeesADA)
+	require.Equal(t, "buy", obs.payload.Buy.Pool)
+	require.Equal(t, "sell", obs.payload.Sell.Pool)
+	rule := Rule{Pair: "NIGHT/ADA", InputADA: 1000, Threshold: "0.5", Direction: "above"}
+	match, err := Compile(event.TypePriceSpread, rule)
+	require.NoError(t, err)
+	require.True(t, match(event.Event{Type: obs.eventType, Payload: obs.payload}))
+	require.False(t, match(event.Event{Type: obs.eventType, Payload: result["NIGHT/ADA/minswap-v2/100"].payload}))
+	rule.Direction = "below"
+	_, err = Compile(event.TypePriceSpread, rule)
+	require.Error(t, err)
+}
+
+func TestPoolEligibility(t *testing.T) {
+	now := time.Unix(1591566291+123456789, 0)
+	p := pool{Slot: 123456789, Network: "mainnet", TxHash: "fixture", FeeNum: 9970, FeeDenom: 10000}
+	p.AssetX.Amount, p.AssetY.Amount = 1, 1
+	require.True(t, p.valid(now))
+	require.False(t, p.valid(now.Add(time.Hour)))
+	require.False(t, p.valid(now.Add(-time.Minute)))
+	p.FromMempool = true
+	require.False(t, p.valid(now))
+	p.FromMempool = false
+	p.Network = "preprod"
+	require.False(t, p.valid(now))
+}

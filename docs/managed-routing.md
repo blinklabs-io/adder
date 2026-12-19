@@ -112,3 +112,15 @@ with Kupo. It adds one synchronous lookup per transaction with spending inputs
 (3 s timeout, 4 MiB response limit). Measure sync lag before enabling it on busy
 networks. Missing inputs can hide spend-only matches. An output alone cannot
 distinguish a payment from change.
+
+## Shai alerts
+
+Set `--shai-origin` or `ADDER_SHAI_ORIGIN` on every mainnet worker that receives
+market rules. Use a trusted HTTPS origin or loopback HTTP for tests. Leave it
+unset on Preview and Preprod. A worker without Shai rejects market assignments.
+
+One WebSocket at `/ws/prices` triggers shared price and pool lookups. The worker
+also checks every 15 seconds. The first observation after startup, reconnect
+or missing data sets a baseline. A crossing triggers a notification. Spread
+estimates include both pool fees and a fixed 5.28 ADA execution and network
+cost. They are estimates for the specified trade size.

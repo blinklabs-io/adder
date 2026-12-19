@@ -154,6 +154,11 @@ func (w *WebhookOutput) processEvent(ctx context.Context, doneChan <-chan struct
 	}
 	context := evt.Context
 	switch evt.Type {
+	case event.TypePriceThreshold, event.TypePriceSpread:
+		if _, ok := payload.(event.MarketAlert); !ok {
+			w.reportError(logger, unexpectedPayloadErr(evt.Type, payload))
+			return
+		}
 	case event.TypeBlock:
 		if context == nil {
 			w.reportError(
@@ -268,6 +273,19 @@ func formatWebhook(e *event.Event, format string) ([]byte, error) {
 	var err error
 	switch format {
 	case "slack":
+		if e.Type == event.TypePriceThreshold || e.Type == event.TypePriceSpread {
+			alert, ok := e.Payload.(event.MarketAlert)
+			if !ok {
+				return nil, unexpectedPayloadErr(e.Type, e.Payload)
+			}
+			title, fields := marketNotification(alert)
+			var text strings.Builder
+			text.WriteString(title)
+			for _, field := range fields {
+				fmt.Fprintf(&text, "\n%s: %s", field.Name, field.Value)
+			}
+			return json.Marshal(map[string]string{"text": text.String()})
+		}
 		text, err := slackfmt.Text(*e)
 		if err != nil {
 			return nil, err
@@ -400,6 +418,12 @@ func formatWebhook(e *event.Event, format string) ([]byte, error) {
 			})
 			baseURL := getBaseURL(gc.NetworkMagic)
 			dme.URL = fmt.Sprintf("%s/tx/%s", baseURL, gc.TransactionHash)
+		case event.TypePriceThreshold, event.TypePriceSpread:
+			alert, ok := e.Payload.(event.MarketAlert)
+			if !ok {
+				return nil, unexpectedPayloadErr(e.Type, e.Payload)
+			}
+			dme.Title, dmefs = marketNotification(alert)
 		default:
 			dwe.Content = fmt.Sprintf("%v", e.Payload)
 		}

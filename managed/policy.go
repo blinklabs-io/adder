@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/adder/event"
+	"github.com/blinklabs-io/adder/market"
 	"github.com/blinklabs-io/adder/plugin"
 )
 
@@ -71,7 +72,7 @@ func supports(name, typ string) bool {
 	if name == "log" {
 		return true
 	}
-	return name == "webhook" && (typ == event.TypeBlock || typ == event.TypeTransaction || typ == event.TypeRollback || typ == event.TypeGovernance)
+	return name == "webhook" && (typ == event.TypeBlock || typ == event.TypeTransaction || typ == event.TypeRollback || typ == event.TypeGovernance || market.IsEvent(typ))
 }
 
 func validateDestinationFields(d Destination) error {
