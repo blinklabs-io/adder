@@ -20,6 +20,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	ouroboros "github.com/blinklabs-io/gouroboros"
 )
 
 const (
@@ -38,9 +40,30 @@ var (
 type CloudOptions struct {
 	APIOrigin       string
 	EnrollmentToken string
+	// Network and NetworkMagic come from the same resolved options as ChainSync.
+	Network      string
+	NetworkMagic uint
+}
+
+type cloudRegistration struct {
+	Network string `json:"network"`
+	Magic   uint32 `json:"network_magic"`
+}
+
+func (opt CloudOptions) registration() (*cloudRegistration, error) {
+	// Keep the original enrollment protocol for embedded clients without a network.
+	if opt.Network == "" && opt.NetworkMagic == 0 {
+		return nil, nil
+	}
+	n, ok := ouroboros.NetworkByName(opt.Network)
+	if !ok || opt.NetworkMagic != 0 && opt.NetworkMagic != uint(n.NetworkMagic) {
+		return nil, errors.New("cloud worker network and magic must agree")
+	}
+	return &cloudRegistration{Network: opt.Network, Magic: n.NetworkMagic}, nil
 }
 
 type cloudLeaseResponse struct {
+	Network    string `json:"network,omitempty"`
 	ID         string `json:"id"`
 	Token      string `json:"token"`
 	Generation uint64 `json:"generation"`
@@ -48,6 +71,7 @@ type cloudLeaseResponse struct {
 }
 
 type cloudConfiguration struct {
+	Network     string                     `json:"network,omitempty"`
 	Manifest    Manifest                   `json:"manifest"`
 	Customers   map[string]json.RawMessage `json:"customers"`
 	Credentials map[string]json.RawMessage `json:"credentials"`
@@ -295,12 +319,20 @@ func RunCloud(ctx context.Context, opt CloudOptions, options Options, start func
 		cancel(nil)
 		router.stopDiagnostics(ctx)
 	}()
+	enrollment, err := opt.registration()
+	if err != nil {
+		return err
+	}
+	var body any
+	if enrollment != nil {
+		body = enrollment
+	}
 	var registration cloudLeaseResponse
 	var attempt time.Time
 	for {
 		registration = cloudLeaseResponse{}
 		attempt = time.Now()
-		err = client.request(ctx, http.MethodPost, "register", opt.EnrollmentToken, nil, &registration)
+		err = client.request(ctx, http.MethodPost, "register", opt.EnrollmentToken, body, &registration)
 		if err == nil {
 			break
 		}
@@ -316,6 +348,9 @@ func RunCloud(ctx context.Context, opt CloudOptions, options Options, start func
 			return nil
 		case <-retry.C:
 		}
+	}
+	if registration.Network != opt.Network {
+		return errors.New("API did not confirm the worker network")
 	}
 	if !cloudWorkerID.MatchString(registration.ID) || registration.Token == "" || registration.Generation == 0 {
 		return errors.New("invalid worker registration")
@@ -345,7 +380,7 @@ func RunCloud(ctx context.Context, opt CloudOptions, options Options, start func
 		defer close(heartbeatDone)
 		cancel(client.maintainLease(ctx, path+"heartbeat", registration.Token, initialDeadline, router, observe))
 	}()
-	router.diagnostic(slog.LevelInfo, "Adder Cloud worker registered", slog.String("worker_id", registration.ID))
+	router.diagnostic(slog.LevelInfo, "Adder Cloud worker registered", slog.String("network", opt.Network), slog.String("worker_id", registration.ID))
 	var applied, acknowledged uint64
 	var shutdown func() error
 	apply := func(target uint64) error {
@@ -356,6 +391,9 @@ func RunCloud(ctx context.Context, opt CloudOptions, options Options, start func
 			}
 			if !worker.canDeliver() {
 				return errCloudLeaseEnded
+			}
+			if cfg.Network != opt.Network {
+				return fmt.Errorf("%w: configuration network mismatch", errCloudLeaseEnded)
 			}
 			if cfg.Manifest.Generation < worker.desired.Load() {
 				return errCloudSuperseded
