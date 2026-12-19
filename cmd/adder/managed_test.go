@@ -68,6 +68,11 @@ func TestCloudRejectsLocalConfigurationBeforeEnrollment(t *testing.T) {
 	}, nil, func(string) (string, bool) { return "", false })
 	require.NoError(t, err)
 	require.ErrorContains(t, runCloudManaged(resolved), "network, address, or socket-path is required")
+	resolved, err = plugin.ResolveConfig(map[string]map[string]map[string]any{
+		"input": {"chainsync": {"network": "", "address": "127.0.0.1:3001"}},
+	}, nil, func(string) (string, bool) { return "", false })
+	require.NoError(t, err)
+	require.ErrorContains(t, runCloudManaged(resolved), "cloud workers require a named ChainSync network")
 	for _, output := range []string{"notify-json", "webhook"} {
 		cfg.Output = output
 		require.ErrorContains(t, runCloudManaged(resolved), "assignments select destinations")

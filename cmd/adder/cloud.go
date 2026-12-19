@@ -31,7 +31,19 @@ func runCloudManaged(resolved *plugin.Configuration) error {
 	if err != nil {
 		return err
 	}
-	opt := managed.CloudOptions{APIOrigin: cloudAPIOrigin, EnrollmentToken: os.Getenv("ADDER_CLOUD_WORKER_TOKEN")}
+	source, err := resolved.Options(plugin.PluginTypeInput, "chainsync")
+	if err != nil {
+		return err
+	}
+	opt := managed.CloudOptions{
+		APIOrigin:       cloudAPIOrigin,
+		EnrollmentToken: os.Getenv("ADDER_CLOUD_WORKER_TOKEN"),
+		Network:         source.String("network"),
+		NetworkMagic:    source.Uint("network-magic"),
+	}
+	if opt.Network == "" {
+		return errors.New("cloud workers require a named ChainSync network")
+	}
 	options := managedOptions
 	options.Logger = logging.GetLoggerForComponent("managed.router")
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
