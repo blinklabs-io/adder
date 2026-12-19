@@ -737,3 +737,34 @@ func TestManagedRateLimitGroupDoesNotBlockAnotherOrigin(t *testing.T) {
 	require.Equal(t, uint64(3), r.Status().Counters.SubmittedToPlugin)
 	require.Equal(t, uint64(3), r.Status().Counters.UnknownOutcomes)
 }
+
+func TestManagedSlackWebhookTransaction(t *testing.T) {
+	b := newAcceptanceBundle(t)
+	got := make(chan []byte, 1)
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" {
+			t.Error("expected a Slack JSON POST")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		got <- body
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer sink.Close()
+	c := localCustomer("alice")
+	d := b.webhook(t, c.ID, "notifications", sink.URL, 1)
+	d.Options["format"] = "slack"
+	d.IntervalMS = 2000
+	c.Filters[0].EventType = event.TypeTransaction
+	c.Destinations = []Destination{d}
+	b.publish(t, 1, c)
+	r := b.start(t, nil)
+	r.dispatch(event.Event{Type: event.TypeTransaction, Context: event.TransactionContext{TransactionHash: "synthetic", NetworkMagic: 2, BlockNumber: 912, SlotNumber: 5162}, Payload: event.TransactionEvent{Fee: 200000}})
+	select {
+	case raw := <-got:
+		require.JSONEq(t, `{"text":"Cardano transaction synthetic (block 912, slot 5162)\nFee: 200000 lovelace"}`, string(raw))
+	case <-time.After(5 * time.Second):
+		t.Fatal("no Slack notification")
+	}
+}

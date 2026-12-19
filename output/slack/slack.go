@@ -18,6 +18,7 @@ import (
 
 	"github.com/blinklabs-io/adder/event"
 	"github.com/blinklabs-io/adder/internal/logging"
+	"github.com/blinklabs-io/adder/internal/slackfmt"
 	"github.com/blinklabs-io/adder/plugin"
 )
 
@@ -120,7 +121,7 @@ func (s *SlackOutput) deliverEvent(ctx context.Context, evt event.Event) {
 	if !s.selected[evt.Type] {
 		return
 	}
-	message, err := formatEvent(evt)
+	message, err := slackfmt.Text(evt)
 	if err != nil {
 		s.reportError(err)
 		return
@@ -129,52 +130,6 @@ func (s *SlackOutput) deliverEvent(ctx context.Context, evt event.Event) {
 		if err := s.deliver(ctx, destination, message); err != nil && ctx.Err() == nil {
 			s.reportError(fmt.Errorf("slack destination %d: %w", i+1, err))
 		}
-	}
-}
-
-func formatEvent(evt event.Event) (string, error) {
-	switch evt.Type {
-	case event.TypeBlock:
-		payload, ok := evt.Payload.(event.BlockEvent)
-		ctx, ctxOK := evt.Context.(event.BlockContext)
-		if !ok || !ctxOK {
-			return "", errors.New("invalid block event for Slack output")
-		}
-		return fmt.Sprintf("Cardano block #%d (slot %d, %s)\nHash: %s\nTransactions: %d",
-			ctx.BlockNumber, ctx.SlotNumber, ctx.Era, payload.BlockHash, payload.TransactionCount), nil
-	case event.TypeTransaction:
-		payload, ok := evt.Payload.(event.TransactionEvent)
-		ctx, ctxOK := evt.Context.(event.TransactionContext)
-		if !ok || !ctxOK {
-			return "", errors.New("invalid transaction event for Slack output")
-		}
-		return fmt.Sprintf("Cardano transaction %s (block %d, slot %d)\nFee: %d lovelace",
-			ctx.TransactionHash, ctx.BlockNumber, ctx.SlotNumber, payload.Fee), nil
-	case event.TypeRollback:
-		payload, ok := evt.Payload.(event.RollbackEvent)
-		if !ok {
-			return "", errors.New("invalid rollback event for Slack output")
-		}
-		return fmt.Sprintf("Cardano rollback to slot %d\nHash: %s", payload.SlotNumber, payload.BlockHash), nil
-	case event.TypeGovernance:
-		payload, ok := evt.Payload.(event.GovernanceEvent)
-		ctx, ctxOK := evt.Context.(event.GovernanceContext)
-		if !ok || !ctxOK {
-			return "", errors.New("invalid governance event for Slack output")
-		}
-		return fmt.Sprintf("Cardano governance event in transaction %s (slot %d)\nProposals: %d; votes: %d; DRep certificates: %d",
-			ctx.TransactionHash, ctx.SlotNumber, len(payload.ProposalProcedures), len(payload.VotingProcedures), len(payload.DRepCertificates)), nil
-	case event.TypeDRepRegistration, event.TypeDRepUpdate, event.TypeDRepRetirement:
-		payload, ok := evt.Payload.(event.DRepCertificateEvent)
-		ctx, ctxOK := evt.Context.(event.GovernanceContext)
-		if !ok || !ctxOK {
-			return "", errors.New("invalid DRep event for Slack output")
-		}
-		return fmt.Sprintf("Cardano DRep %s: %s (transaction %s, slot %d)",
-			payload.Certificate.CertificateType, payload.Certificate.DRepId,
-			ctx.TransactionHash, ctx.SlotNumber), nil
-	default:
-		return "", fmt.Errorf("unsupported Slack event type %q", evt.Type)
 	}
 }
 

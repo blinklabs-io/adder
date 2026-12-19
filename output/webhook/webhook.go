@@ -33,6 +33,7 @@ import (
 	"github.com/blinklabs-io/adder/event"
 	"github.com/blinklabs-io/adder/internal/explorer"
 	"github.com/blinklabs-io/adder/internal/logging"
+	"github.com/blinklabs-io/adder/internal/slackfmt"
 	"github.com/blinklabs-io/adder/internal/version"
 	"github.com/blinklabs-io/adder/plugin"
 	"github.com/blinklabs-io/adder/state"
@@ -265,6 +266,12 @@ func formatWebhook(e *event.Event, format string) ([]byte, error) {
 	var data []byte
 	var err error
 	switch format {
+	case "slack":
+		text, err := slackfmt.Text(*e)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(map[string]string{"text": text})
 	case "discord":
 		var dwe DiscordWebhookEvent
 		var dme DiscordMessageEmbed

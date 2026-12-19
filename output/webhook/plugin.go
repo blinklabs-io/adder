@@ -69,8 +69,9 @@ func init() {
 
 func newFromOptions(values plugin.Options) (plugin.ManagedPlugin, error) {
 	if values.String("format") != "adder" &&
-		values.String("format") != "discord" {
-		return nil, errors.New("format must be adder or discord")
+		values.String("format") != "discord" &&
+		values.String("format") != "slack" {
+		return nil, errors.New("format must be adder, discord or slack")
 	}
 	if err := plugin.ValidateHTTPURL(values.String("url")); err != nil {
 		return nil, fmt.Errorf("url: %w", err)

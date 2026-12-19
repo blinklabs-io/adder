@@ -93,7 +93,7 @@ The registry currently contains 22 output names: the `aws` package registers bot
 | Output | Managed disposition |
 | --- | --- |
 | `log` | Enabled for trusted local JSON append files whose basename starts with the owning customer ID followed by a dot (for example, `u1.events.jsonl`). The actual file open is confined and verifies regular-file identity. No arbitrary output paths or stdout payload destinations. |
-| `webhook` | Enabled for one target, `adder` or `discord` format, instance-owned credentials, confined transport, authority quota and bounded retries. Redirects, environment proxies, private/reserved destinations and DNS changes into denied addresses are rejected. `state-path`, TLS verification bypass and undeclared options are rejected. |
+| `webhook` | Enabled for one target, `adder`, `discord` or `slack` format, instance-owned credentials, confined transport, authority quota and bounded retries. Slack requires at least 1000 ms between requests and uses the Slack output’s Cardano event text. Redirects, environment proxies, private/reserved destinations and DNS changes into denied addresses are rejected. `state-path`, TLS verification bypass and undeclared options are rejected. |
 | `slack`, `telegram`, `discord`, `matrix`, `signal`, `push` | Rejected: bot/server lifecycle, multi-target sending or provider-account quota needs a dedicated adapter. |
 | `sns`, `sqs`, `pubsub`, `s3`, `kafka`, `nats`, `mqtt`, `rabbitmq`, `redis`, `postgres`, `clickhouse`, `elasticsearch` | Rejected: SDK/broker buffers, retries, endpoint discovery, credentials and quota boundaries need a dedicated adapter. |
 | `notify`, `notify-json` | Rejected: desktop and file side effects are not customer-isolated. |

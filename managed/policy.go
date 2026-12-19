@@ -151,8 +151,11 @@ func (r *Router) validateDestination(customer string, d Destination, values map[
 		if d.LimitGroup != quotaAuthority(u) || d.IntervalMS < 1 || d.IntervalMS > 60000 {
 			return errors.New("limit_group must equal canonical target authority and interval_ms must be 1..60000")
 		}
-		if format, ok := values["format"]; ok && format != "adder" && format != "discord" {
+		if format, ok := values["format"]; ok && format != "adder" && format != "discord" && format != "slack" {
 			return errors.New("invalid webhook format")
+		}
+		if values["format"] == "slack" && d.IntervalMS < 1000 {
+			return errors.New("slack interval_ms must be at least 1000")
 		}
 		if values["format"] == "discord" && d.IntervalMS < 2000 {
 			return errors.New("discord interval_ms must be at least 2000; Retry-After remains authoritative")
