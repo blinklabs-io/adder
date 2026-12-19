@@ -134,6 +134,11 @@ func WithReconnectCallback(callback func()) ChainSyncOptionFunc {
 	}
 }
 
+// WithBlockfrostURL enables input resolution through a trusted network-specific API.
+func WithBlockfrostURL(endpoint string) ChainSyncOptionFunc {
+	return func(c *ChainSync) { c.blockfrostURL = endpoint }
+}
+
 // WithKupoUrl specifies the optional Kupo endpoint for resolving transaction inputs.
 func WithKupoUrl(
 	url string,

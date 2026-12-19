@@ -7,7 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -392,6 +394,16 @@ func (c *customerLane) process(i item) {
 		retainedRules := make([]string, len(rules))
 		copy(retainedRules, rules)
 		s := submission{i.event, i.occurrence, i.config.prepared.config.Revision, retainedRules, i.weight + 80*int64(len(rules))}
+		// Only the Slack copy gets names from the revision that matched this
+		// event. The shared event and Local JSON remain untouched.
+		if i.event.Type == event.TypeTransaction && d.spec.config.Plugin == "webhook" && d.spec.config.Options["format"] == "slack" {
+			names, addresses := matchedNames(i.config.prepared.rules, rules)
+			s.event = i.event.WithMatchedFilters(names, addresses)
+			s.weight += int64(len(names) + 64)
+			for _, addr := range addresses {
+				s.weight += int64(len(addr) + 16)
+			}
+		}
 		if !reserveQueue(&d.retained, s.weight, r.destinationCapacity()) {
 			d.drop(s, false)
 			continue
@@ -415,6 +427,31 @@ func (c *customerLane) process(i item) {
 			d.drop(s, false)
 		}
 	}
+}
+
+// Keep the notification bounded even when a customer matches many rules.
+func matchedNames(config []compiledRule, sortedIDs []string) (string, []string) {
+	var addresses []string
+	const limit = 5
+	names := make([]string, 0, min(limit, len(sortedIDs)))
+	for _, rule := range config {
+		if _, ok := slices.BinarySearch(sortedIDs, rule.ID); !ok {
+			continue
+		}
+		addresses = append(addresses, rule.Criteria.Addresses...)
+		name := rule.Name
+		if name == "" {
+			name = rule.ID
+		}
+		names = append(names, name)
+		if len(names) == limit {
+			break
+		}
+	}
+	if more := len(sortedIDs) - len(names); more > 0 {
+		names = append(names, fmt.Sprintf("+%d more", more))
+	}
+	return strings.Join(names, ", "), addresses
 }
 
 func (r *Router) record(action, customer, destination string, occurrence, revision uint64, rules []string) {

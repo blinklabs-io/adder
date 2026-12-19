@@ -37,6 +37,12 @@ func init() {
 			NewFromOptionsFunc: newFromOptions,
 			Options: []plugin.PluginOption{
 				{
+					Name:         "blockfrost-url",
+					Type:         plugin.PluginOptionTypeString,
+					Description:  "Blockfrost-compatible API base URL for resolving transaction inputs (including /api/v0)",
+					DefaultValue: "",
+				},
+				{
 					Name:         "kupo-url",
 					Type:         plugin.PluginOptionTypeString,
 					DefaultValue: "",
@@ -117,6 +123,14 @@ func init() {
 }
 
 func newFromOptions(values plugin.Options) (plugin.ManagedPlugin, error) {
+	if endpoint := values.String("blockfrost-url"); endpoint != "" {
+		if values.String("kupo-url") != "" {
+			return nil, errors.New("choose one transaction input resolver")
+		}
+		if err := plugin.ValidateHTTPURL(endpoint); err != nil {
+			return nil, fmt.Errorf("blockfrost-url: %w", err)
+		}
+	}
 	if endpoint := values.String("kupo-url"); endpoint != "" {
 		if err := plugin.ValidateHTTPURL(endpoint); err != nil {
 			return nil, fmt.Errorf("kupo-url: %w", err)
@@ -145,6 +159,7 @@ func newFromOptions(values plugin.Options) (plugin.ManagedPlugin, error) {
 			logging.GetLogger().With("plugin", "input.chainsync"),
 		),
 		WithNetwork(values.String("network")),
+		WithBlockfrostURL(values.String("blockfrost-url")),
 		WithKupoUrl(values.String("kupo-url")),
 		WithNetworkMagic(nm),
 		WithAddress(values.String("address")),

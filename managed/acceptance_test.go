@@ -756,14 +756,28 @@ func TestManagedSlackWebhookTransaction(t *testing.T) {
 	d := b.webhook(t, c.ID, "notifications", sink.URL, 1)
 	d.Options["format"] = "slack"
 	d.IntervalMS = 2000
-	c.Filters[0].EventType = event.TypeTransaction
+	c.Filters = []Rule{
+		{ID: "wallet", Name: "Bursa Preview", EventType: event.TypeTransaction, Destination: "all"},
+		{ID: "second", Name: "Another filter", EventType: event.TypeTransaction, Destination: "notifications"},
+		{ID: "other", Name: "No match", EventType: event.TypeBlock, Destination: "all"},
+	}
 	c.Destinations = []Destination{d}
 	b.publish(t, 1, c)
 	r := b.start(t, nil)
-	r.dispatch(event.Event{Type: event.TypeTransaction, Context: event.TransactionContext{TransactionHash: "synthetic", NetworkMagic: 2, BlockNumber: 912, SlotNumber: 5162}, Payload: event.TransactionEvent{Fee: 200000}})
+	hash := strings.Repeat("a", 64)
+	r.dispatch(event.Event{Type: event.TypeTransaction, Context: event.TransactionContext{TransactionHash: hash, NetworkMagic: 2, BlockNumber: 912, SlotNumber: 5162}, Payload: event.TransactionEvent{Fee: 200000}})
 	select {
 	case raw := <-got:
-		require.JSONEq(t, `{"text":"Cardano transaction synthetic (block 912, slot 5162)\nFee: 200000 lovelace"}`, string(raw))
+		var msg struct {
+			Text string `json:"text"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &msg))
+		require.Contains(t, msg.Text, "Bursa Preview, Another filter")
+		require.NotContains(t, msg.Text, "No match")
+		require.Contains(t, msg.Text, "*Block*  912")
+		require.Contains(t, msg.Text, "0.2 tADA")
+		require.Contains(t, msg.Text, "https://preview.cardanoscan.io/transaction/"+hash+"|View in Explorer")
+		require.Equal(t, uint64(1), r.Status().Counters.SubmittedToPlugin)
 	case <-time.After(5 * time.Second):
 		t.Fatal("no Slack notification")
 	}

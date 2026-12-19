@@ -128,6 +128,9 @@ func (c cloudClient) request(ctx context.Context, method, path, token string, bo
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
+	if strings.HasSuffix(path, "/configuration") {
+		req.Header.Set("X-Adder-Filter-Names", "1")
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

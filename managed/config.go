@@ -19,6 +19,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/blinklabs-io/adder/filter/cardano"
 	"github.com/blinklabs-io/adder/internal/restrictedfile"
@@ -141,6 +143,7 @@ type credential struct {
 
 // Rule chooses all destinations or one destination ID for a canonical event type.
 type Rule struct {
+	Name        string           `json:"name,omitempty"`
 	ID          string           `json:"id"`
 	EventType   string           `json:"event_type"`
 	Criteria    cardano.Criteria `json:"criteria,omitempty"`
@@ -358,6 +361,10 @@ func (r *Router) loadCustomer(ref CustomerRef, budget *preparationBudget) (*prep
 			return nil, errors.New("invalid or duplicate rule ID")
 		}
 		rules[rule.ID] = true
+		rule.Name = strings.TrimSpace(rule.Name)
+		if utf8.RuneCountInString(rule.Name) > 64 || strings.IndexFunc(rule.Name, unicode.IsControl) >= 0 {
+			return nil, errors.New("invalid filter name")
+		}
 		if rule.Destination != "all" && p.specs[rule.Destination].config.ID == "" {
 			return nil, errors.New("rule references an unknown destination")
 		}

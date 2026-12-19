@@ -99,3 +99,15 @@ The registry currently contains 22 output names: the `aws` package registers bot
 | `notify`, `notify-json` | Rejected: desktop and file side effects are not customer-isolated. |
 
 Future output adapters must establish lifecycle, allowed events, fanout, retained buffers, rate limits, credentials, target restrictions and observable outcomes. The registry alone is not a hot-reload capability claim.
+
+## Slack transaction alerts
+
+Allow `hooks.slack.com` on the API and every assigned worker. Customers save their
+own incoming webhook. Alerts use the matching filter names, falling back to rule IDs.
+
+For direction and change, set `--input-chainsync-blockfrost-url` to a trusted
+Dingo API base ending in `/api/v0` on the worker’s network. Do not configure it together
+with Kupo. It adds one synchronous lookup per transaction with spending inputs
+(3 s timeout, 4 MiB response limit). Measure sync lag before enabling it on busy
+networks. Missing inputs can hide spend-only matches. An output alone cannot
+distinguish a payment from change.
