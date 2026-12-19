@@ -14,7 +14,9 @@ Upgrade the API in mainnet-only mode first. For existing workers and bodyless re
 
 The CLI registers at `POST /worker/v1/register` with the resolved ChainSync network and magic, for example `{"network":"preview","network_magic":2}`. It rejects conflicting overrides. Registration and every configuration must echo the same network. Use a different enrollment credential for each network.
 
-It uses the returned worker ID and bearer token for `POST heartbeat`, `GET configuration` and `POST applied` under `/worker/v1/{id}/`. The configuration contains the manifest plus customer and credential maps keyed by filename. These stay in memory. An empty assignment is valid. Local log destinations use `--managed-log-dir` or a temporary directory removed on shutdown.
+It uses the returned worker ID and bearer token for `POST heartbeat`, `GET configuration` and `POST applied` under `/worker/v1/{id}/`. The configuration contains the manifest plus customer and credential maps keyed by filename. These stay in memory. An empty assignment is valid. Log destinations use `--managed-log-dir` or a temporary directory removed on shutdown.
+
+When registration returns `X-Adder-Local-Matches: 1`, Adder also posts the newest match per account and rule to `POST /worker/v1/{id}/matches`. This best-effort path flushes every two seconds, holds up to 256 pending keys and summarizes events over 64 KiB. It runs independently of webhooks and heartbeats. Set `--managed-log-dir` explicitly to keep writing the fallback `local-log` file as well.
 
 Heartbeats run independently of reloads, every five seconds or halfway through the remaining lease if sooner. The worker discards superseded assignments before switching routes. A failed reload retains the previous configuration. A missed renewal retries while the lease is valid. When the lease expires, the worker stops new attempts, cancels in-flight deliveries and exits. A receiver may already have processed a canceled request, so its outcome is uncertain. A supervisor must restart the worker to register again.
 

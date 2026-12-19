@@ -42,6 +42,7 @@ func (c *counterSet) value() Counters {
 }
 
 type item struct {
+	localJSON  json.RawMessage
 	event      event.Event
 	occurrence uint64
 	config     *appliedCustomer
@@ -286,6 +287,10 @@ func (r *Router) dispatch(e event.Event) {
 	started := time.Now()
 	encoded, err := json.Marshal(e)
 	weight := int64(len(encoded))*8 + 256
+	var localJSON json.RawMessage
+	if r.cloud != nil && r.cloud.local != nil && err == nil {
+		localJSON = localPayload(e, encoded)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if len(r.lanes) == 0 {
@@ -306,7 +311,7 @@ func (r *Router) dispatch(e event.Event) {
 		config := lane.active
 		config.refs.Add(1)
 		select {
-		case lane.input <- item{e, sequence, config, weight}:
+		case lane.input <- item{event: e, occurrence: sequence, config: config, weight: weight, localJSON: localJSON}:
 		default:
 			lane.retained.Add(-weight)
 			config.release()
@@ -369,7 +374,13 @@ func (c *customerLane) process(i item) {
 			slog.String("component", "managed.router"), slog.String("action", "filter_matched"),
 			slog.String("customer_id", c.id), slog.String("rule_id", rule.ID), slog.String("event_type", rule.EventType),
 			slog.Uint64("revision", i.config.prepared.config.Revision), slog.Uint64("occurrence_id", i.occurrence))
+		if len(i.localJSON) > 0 {
+			r.cloud.local.capture(c.id, rule.ID, i.config.prepared.config.Revision, i)
+		}
 		for id, destination := range i.config.destinations {
+			if len(i.localJSON) > 0 && !r.cloud.local.explicitLog && id == "local-log" && destination.spec.config.Plugin == "log" {
+				continue
+			}
 			if rule.Destination == "all" || rule.Destination == id {
 				routes[destination] = append(routes[destination], rule.ID)
 			}
