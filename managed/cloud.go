@@ -20,6 +20,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	ouroboros "github.com/blinklabs-io/gouroboros"
 )
 
 const (
@@ -38,9 +40,30 @@ var (
 type CloudOptions struct {
 	APIOrigin       string
 	EnrollmentToken string
+	// Network and NetworkMagic come from the same resolved options as ChainSync.
+	Network      string
+	NetworkMagic uint
+}
+
+type cloudRegistration struct {
+	Network string `json:"network"`
+	Magic   uint32 `json:"network_magic"`
+}
+
+func (opt CloudOptions) registration() (*cloudRegistration, error) {
+	// Keep the original enrollment protocol for embedded clients without a network.
+	if opt.Network == "" && opt.NetworkMagic == 0 {
+		return nil, nil
+	}
+	n, ok := ouroboros.NetworkByName(opt.Network)
+	if !ok || opt.NetworkMagic != 0 && opt.NetworkMagic != uint(n.NetworkMagic) {
+		return nil, errors.New("cloud worker network and magic must agree")
+	}
+	return &cloudRegistration{Network: opt.Network, Magic: n.NetworkMagic}, nil
 }
 
 type cloudLeaseResponse struct {
+	Network    string `json:"network,omitempty"`
 	ID         string `json:"id"`
 	Token      string `json:"token"`
 	Generation uint64 `json:"generation"`
@@ -48,6 +71,7 @@ type cloudLeaseResponse struct {
 }
 
 type cloudConfiguration struct {
+	Network     string                     `json:"network,omitempty"`
 	Manifest    Manifest                   `json:"manifest"`
 	Customers   map[string]json.RawMessage `json:"customers"`
 	Credentials map[string]json.RawMessage `json:"credentials"`
@@ -67,6 +91,7 @@ func (s cloudStatusError) retryable() bool {
 type cloudClient struct {
 	bundleLimit int64
 	origin      string
+	network     string
 	client      *http.Client
 }
 
@@ -82,7 +107,7 @@ func newCloudClient(opt CloudOptions) (cloudClient, error) {
 	if len(opt.EnrollmentToken) < 32 || strings.ContainsAny(opt.EnrollmentToken, " \t\n\r") {
 		return cloudClient{}, errors.New("invalid cloud enrollment token")
 	}
-	return cloudClient{origin: u.String(), client: &http.Client{
+	return cloudClient{origin: u.String(), network: opt.Network, client: &http.Client{
 		Timeout:       3 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil
@@ -127,6 +152,25 @@ func (c cloudClient) request(ctx context.Context, method, path, token string, bo
 	data, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
 	if err != nil || int64(len(data)) > limit {
 		return errors.New("invalid worker response size")
+	}
+	if path == "register" || strings.HasSuffix(path, "/configuration") {
+		return decodeCloudAssignment(data, response, c.network)
+	}
+	return decode(data, response)
+}
+
+// Check the confirmation independently: a schema error elsewhere in the same
+// response must not hide a network mismatch and keep previous routes active.
+func decodeCloudAssignment(data []byte, response any, expected string) error {
+	var header struct {
+		Network string `json:"network"`
+	}
+	err := json.Unmarshal(data, &header)
+	if err != nil && !json.Valid(data) {
+		return errors.New("invalid configuration JSON")
+	}
+	if err != nil || header.Network != expected {
+		return fmt.Errorf("%w: API did not confirm the worker network", errCloudLeaseEnded)
 	}
 	return decode(data, response)
 }
@@ -295,17 +339,25 @@ func RunCloud(ctx context.Context, opt CloudOptions, options Options, start func
 		cancel(nil)
 		router.stopDiagnostics(ctx)
 	}()
+	enrollment, err := opt.registration()
+	if err != nil {
+		return err
+	}
+	var body any
+	if enrollment != nil {
+		body = enrollment
+	}
 	var registration cloudLeaseResponse
 	var attempt time.Time
 	for {
 		registration = cloudLeaseResponse{}
 		attempt = time.Now()
-		err = client.request(ctx, http.MethodPost, "register", opt.EnrollmentToken, nil, &registration)
+		err = client.request(ctx, http.MethodPost, "register", opt.EnrollmentToken, body, &registration)
 		if err == nil {
 			break
 		}
 		var status cloudStatusError
-		if errors.As(err, &status) && !status.retryable() {
+		if errors.Is(err, errCloudLeaseEnded) || (errors.As(err, &status) && !status.retryable()) {
 			return err
 		}
 		router.diagnostic(slog.LevelWarn, "Adder Cloud registration pending", slog.String("error", err.Error()))
@@ -345,7 +397,7 @@ func RunCloud(ctx context.Context, opt CloudOptions, options Options, start func
 		defer close(heartbeatDone)
 		cancel(client.maintainLease(ctx, path+"heartbeat", registration.Token, initialDeadline, router, observe))
 	}()
-	router.diagnostic(slog.LevelInfo, "Adder Cloud worker registered", slog.String("worker_id", registration.ID))
+	router.diagnostic(slog.LevelInfo, "Adder Cloud worker registered", slog.String("network", opt.Network), slog.String("worker_id", registration.ID))
 	var applied, acknowledged uint64
 	var shutdown func() error
 	apply := func(target uint64) error {

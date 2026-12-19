@@ -10,7 +10,11 @@ The normal HTTP API and `/events` observer are not started in managed mode. Glob
 
 Set `--cloud-api-origin` to an HTTPS origin and supply `ADDER_CLOUD_WORKER_TOKEN` through the process environment. Plain HTTP is limited to literal loopback addresses for tests. Keep the default output and omit the file configuration, credential and operator token flags. Assignments select the destinations. Keep the same ChainSync and destination restrictions.
 
-The worker registers at `POST /worker/v1/register`. It uses the returned worker ID and bearer token for `POST heartbeat`, `GET configuration` and `POST applied` under `/worker/v1/{id}/`. The configuration contains the manifest plus customer and credential maps keyed by filename. These stay in memory. An empty assignment is valid. Local log destinations use `--managed-log-dir` or a temporary directory removed on shutdown.
+Upgrade the API in mainnet-only mode first. For existing workers and bodyless registrations, keep the original registration, heartbeat and configuration response fields. Older workers reject unknown fields. Upgrade all workers before requiring named enrollment or enabling a second network.
+
+The CLI registers at `POST /worker/v1/register` with the resolved ChainSync network and magic, for example `{"network":"preview","network_magic":2}`. It rejects conflicting overrides. Registration and every configuration must echo the same network. Use a different enrollment credential for each network.
+
+It uses the returned worker ID and bearer token for `POST heartbeat`, `GET configuration` and `POST applied` under `/worker/v1/{id}/`. The configuration contains the manifest plus customer and credential maps keyed by filename. These stay in memory. An empty assignment is valid. Local log destinations use `--managed-log-dir` or a temporary directory removed on shutdown.
 
 Heartbeats run independently of reloads, every five seconds or halfway through the remaining lease if sooner. The worker discards superseded assignments before switching routes. A failed reload retains the previous configuration. A missed renewal retries while the lease is valid. When the lease expires, the worker stops new attempts, cancels in-flight deliveries and exits. A receiver may already have processed a canceled request, so its outcome is uncertain. A supervisor must restart the worker to register again.
 
