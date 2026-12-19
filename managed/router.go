@@ -394,9 +394,10 @@ func (c *customerLane) process(i item) {
 		retainedRules := make([]string, len(rules))
 		copy(retainedRules, rules)
 		s := submission{i.event, i.occurrence, i.config.prepared.config.Revision, retainedRules, i.weight + 80*int64(len(rules))}
-		// Only the Slack copy gets names from the revision that matched this
+		// Only Slack and Discord copies get names from the revision that matched this
 		// event. The shared event and Local JSON remain untouched.
-		if i.event.Type == event.TypeTransaction && d.spec.config.Plugin == "webhook" && d.spec.config.Options["format"] == "slack" {
+		format := d.spec.config.Options["format"]
+		if i.event.Type == event.TypeTransaction && d.spec.config.Plugin == "webhook" && (format == "slack" || format == "discord") {
 			names, addresses := matchedNames(i.config.prepared.rules, rules)
 			s.event = i.event.WithMatchedFilters(names, addresses)
 			s.weight += int64(len(names) + 64)

@@ -34,6 +34,7 @@ import (
 	"github.com/blinklabs-io/adder/internal/explorer"
 	"github.com/blinklabs-io/adder/internal/logging"
 	"github.com/blinklabs-io/adder/internal/slackfmt"
+	"github.com/blinklabs-io/adder/internal/txfmt"
 	"github.com/blinklabs-io/adder/internal/version"
 	"github.com/blinklabs-io/adder/plugin"
 	"github.com/blinklabs-io/adder/state"
@@ -300,10 +301,12 @@ func formatWebhook(e *event.Event, format string) ([]byte, error) {
 				Name:  "Block Hash",
 				Value: be.BlockHash,
 			})
-			dmefs = append(dmefs, &DiscordMessageEmbedField{
-				Name:  "Issuer Vkey",
-				Value: be.IssuerVkey,
-			})
+			if be.IssuerVkey != "" {
+				dmefs = append(dmefs, &DiscordMessageEmbedField{
+					Name:  "Issuer Vkey",
+					Value: be.IssuerVkey,
+				})
+			}
 			baseURL := getBaseURL(bc.NetworkMagic)
 			dme.URL = fmt.Sprintf("%s/block/%s", baseURL, be.BlockHash)
 		case event.TypeRollback:
@@ -316,10 +319,12 @@ func formatWebhook(e *event.Event, format string) ([]byte, error) {
 				Name:  "Slot Number",
 				Value: strconv.FormatUint(be.SlotNumber, 10),
 			})
-			dmefs = append(dmefs, &DiscordMessageEmbedField{
-				Name:  "Block Hash",
-				Value: be.BlockHash,
-			})
+			if be.BlockHash != "" {
+				dmefs = append(dmefs, &DiscordMessageEmbedField{
+					Name:  "Block Hash",
+					Value: be.BlockHash,
+				})
+			}
 		case event.TypeTransaction:
 			te, ok := e.Payload.(event.TransactionEvent)
 			if !ok {
@@ -328,6 +333,13 @@ func formatWebhook(e *event.Event, format string) ([]byte, error) {
 			tc, ok := e.Context.(event.TransactionContext)
 			if !ok {
 				return nil, unexpectedContextErr(e.Type, e.Context)
+			}
+			if labels, watched := e.MatchedFilters(); labels != "" {
+				details, err := txfmt.Summarize(tc, te, watched)
+				if err == nil {
+					return managedDiscordTransaction(tc, te, labels, details)
+				}
+				// Custom networks and synthetic IDs keep the original embed.
 			}
 			dme.Title = "New Cardano Transaction"
 			dmefs = append(dmefs, &DiscordMessageEmbedField{
@@ -406,6 +418,33 @@ func formatWebhook(e *event.Event, format string) ([]byte, error) {
 		}
 	}
 	return data, nil
+}
+
+func managedDiscordTransaction(ctx event.TransactionContext, tx event.TransactionEvent, labels string, details txfmt.Summary) ([]byte, error) {
+	type embed struct {
+		DiscordMessageEmbed
+		Description string `json:"description,omitempty"`
+	}
+	// Keep user-supplied labels within one literal code span.
+	label := "\x60" + strings.ReplaceAll(labels, "\x60", "′") + "\x60"
+	msg := embed{
+		DiscordMessageEmbed: DiscordMessageEmbed{
+			URL:   details.Explorer,
+			Title: "New Cardano Transaction",
+			Fields: []*DiscordMessageEmbedField{
+				{Name: "Filter", Value: label},
+				{Name: "Network", Value: details.Network},
+				{Name: "Fee", Value: details.Fee},
+				{Name: "Inputs", Value: strconv.Itoa(len(tx.Inputs))},
+				{Name: "Outputs", Value: strconv.Itoa(len(tx.Outputs))},
+				{Name: "Block Number", Value: strconv.FormatUint(ctx.BlockNumber, 10)},
+				{Name: "Slot Number", Value: strconv.FormatUint(ctx.SlotNumber, 10)},
+				{Name: "Transaction Hash", Value: ctx.TransactionHash},
+			},
+		},
+		Description: strings.ReplaceAll(details.Movement, "*", "**"),
+	}
+	return json.Marshal(map[string][]embed{"embeds": {msg}})
 }
 
 // FormatDiscord formats an event as a Discord message using the existing webhook layout.

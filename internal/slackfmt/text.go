@@ -20,8 +20,12 @@ func Text(evt event.Event) (string, error) {
 		if !ok || !ctxOK {
 			return "", errors.New("invalid block event for Slack output")
 		}
-		return fmt.Sprintf("Cardano block #%d (slot %d, %s)\nHash: %s\nTransactions: %d",
-			ctx.BlockNumber, ctx.SlotNumber, ctx.Era, payload.BlockHash, payload.TransactionCount), nil
+		era := ctx.Era
+		if era != "" {
+			era = ", " + era
+		}
+		return fmt.Sprintf("Cardano block #%d (slot %d%s)\nHash: %s\nTransactions: %d",
+			ctx.BlockNumber, ctx.SlotNumber, era, payload.BlockHash, payload.TransactionCount), nil
 	case event.TypeTransaction:
 		payload, ok := evt.Payload.(event.TransactionEvent)
 		ctx, ctxOK := evt.Context.(event.TransactionContext)
@@ -37,6 +41,9 @@ func Text(evt event.Event) (string, error) {
 		payload, ok := evt.Payload.(event.RollbackEvent)
 		if !ok {
 			return "", errors.New("invalid rollback event for Slack output")
+		}
+		if payload.BlockHash == "" {
+			return fmt.Sprintf("Cardano rollback to slot %d", payload.SlotNumber), nil
 		}
 		return fmt.Sprintf("Cardano rollback to slot %d\nHash: %s", payload.SlotNumber, payload.BlockHash), nil
 	case event.TypeGovernance:
