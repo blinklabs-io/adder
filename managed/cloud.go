@@ -91,6 +91,7 @@ func (s cloudStatusError) retryable() bool {
 type cloudClient struct {
 	bundleLimit int64
 	origin      string
+	network     string
 	client      *http.Client
 }
 
@@ -106,7 +107,7 @@ func newCloudClient(opt CloudOptions) (cloudClient, error) {
 	if len(opt.EnrollmentToken) < 32 || strings.ContainsAny(opt.EnrollmentToken, " \t\n\r") {
 		return cloudClient{}, errors.New("invalid cloud enrollment token")
 	}
-	return cloudClient{origin: u.String(), client: &http.Client{
+	return cloudClient{origin: u.String(), network: opt.Network, client: &http.Client{
 		Timeout:       3 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil
@@ -151,6 +152,25 @@ func (c cloudClient) request(ctx context.Context, method, path, token string, bo
 	data, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
 	if err != nil || int64(len(data)) > limit {
 		return errors.New("invalid worker response size")
+	}
+	if path == "register" || strings.HasSuffix(path, "/configuration") {
+		return decodeCloudAssignment(data, response, c.network)
+	}
+	return decode(data, response)
+}
+
+// Check the confirmation independently: a schema error elsewhere in the same
+// response must not hide a network mismatch and keep previous routes active.
+func decodeCloudAssignment(data []byte, response any, expected string) error {
+	var header struct {
+		Network string `json:"network"`
+	}
+	err := json.Unmarshal(data, &header)
+	if err != nil && !json.Valid(data) {
+		return errors.New("invalid configuration JSON")
+	}
+	if err != nil || header.Network != expected {
+		return fmt.Errorf("%w: API did not confirm the worker network", errCloudLeaseEnded)
 	}
 	return decode(data, response)
 }
@@ -337,7 +357,7 @@ func RunCloud(ctx context.Context, opt CloudOptions, options Options, start func
 			break
 		}
 		var status cloudStatusError
-		if errors.As(err, &status) && !status.retryable() {
+		if errors.Is(err, errCloudLeaseEnded) || (errors.As(err, &status) && !status.retryable()) {
 			return err
 		}
 		router.diagnostic(slog.LevelWarn, "Adder Cloud registration pending", slog.String("error", err.Error()))
@@ -348,9 +368,6 @@ func RunCloud(ctx context.Context, opt CloudOptions, options Options, start func
 			return nil
 		case <-retry.C:
 		}
-	}
-	if registration.Network != opt.Network {
-		return errors.New("API did not confirm the worker network")
 	}
 	if !cloudWorkerID.MatchString(registration.ID) || registration.Token == "" || registration.Generation == 0 {
 		return errors.New("invalid worker registration")
@@ -391,9 +408,6 @@ func RunCloud(ctx context.Context, opt CloudOptions, options Options, start func
 			}
 			if !worker.canDeliver() {
 				return errCloudLeaseEnded
-			}
-			if cfg.Network != opt.Network {
-				return fmt.Errorf("%w: configuration network mismatch", errCloudLeaseEnded)
 			}
 			if cfg.Manifest.Generation < worker.desired.Load() {
 				return errCloudSuperseded
