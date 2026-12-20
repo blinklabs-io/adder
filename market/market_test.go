@@ -4,6 +4,11 @@
 package market
 
 import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -168,4 +173,31 @@ func TestSpreadRejectsRegressingPool(t *testing.T) {
 		})
 	}
 	require.Equal(t, []int64{23692209}, got)
+}
+
+func TestFeedPollsWhileSocketUnavailable(t *testing.T) {
+	var prices atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ws/prices":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "/api/v1/prices/ada-usd":
+			_, _ = fmt.Fprintf(w, `{"priceNumerator":"%d","priceDenominator":"100","validation":"qualified","observedAt":"%s"}`, 43+prices.Add(1), time.Now().UTC().Format(time.RFC3339Nano))
+		case "/api/v1/pools":
+			_, _ = w.Write([]byte("{}"))
+		}
+	}))
+	defer srv.Close()
+	f, err := NewFeed(srv.URL)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), reconcile+5*time.Second)
+	defer cancel()
+	var disconnected atomic.Bool
+	var got event.Event
+	f.Run(ctx, func() { disconnected.Store(true) }, func(e event.Event) { got = e; cancel() })
+	require.True(t, disconnected.Load())
+	require.Equal(t, event.TypePriceThreshold, got.Type)
+	a := got.Payload.(event.MarketAlert)
+	require.Equal(t, int64(440000), a.PreviousMicros)
+	require.Equal(t, int64(450000), a.ValueMicros)
 }

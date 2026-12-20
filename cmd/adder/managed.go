@@ -35,7 +35,7 @@ var (
 
 func bindManagedFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&cloudAPIOrigin, "cloud-api-origin", "", "enroll in Adder Cloud and pull assigned configuration")
-	fs.StringVar(&managedOptions.ShaiOrigin, "shai-origin", os.Getenv("ADDER_SHAI_ORIGIN"), "enable mainnet market alerts from a trusted Shai origin")
+	fs.StringVar(&managedOptions.ShaiOrigin, "shai-origin", os.Getenv("ADDER_SHAI_ORIGIN"), "enable market alerts from a trusted Shai origin")
 	fs.StringVar(&managedOptions.ConfigDir, "managed-config-dir", "", "enable managed routing using this configuration directory")
 	fs.StringVar(&managedOptions.CredentialsDir, "managed-credentials-dir", "", "restricted managed credential directory")
 	fs.StringVar(&managedOptions.LogDir, "managed-log-dir", "", "trusted local managed event file directory")
@@ -63,9 +63,6 @@ func validateManagedInput(resolved *plugin.Configuration) error {
 	options, err := resolved.Options(plugin.PluginTypeInput, "chainsync")
 	if err != nil {
 		return err
-	}
-	if managedOptions.ShaiOrigin != "" && (options.String("network") != "mainnet" || options.Uint("network-magic") != 0 && options.Uint("network-magic") != 764824073) {
-		return errors.New("market alerts require mainnet ChainSync")
 	}
 	if !options.Bool("intersect-tip") || !options.Bool("auto-reconnect") || options.String("state-path") != "" || options.String("intersect-point") != "" {
 		return errors.New("managed live-tail requires intersect-tip, auto-reconnect and no cursor state or intersect-point")

@@ -38,6 +38,8 @@ type MarketAlert struct {
 	Sell       *MarketVenue      `json:"sell,omitempty"`
 	Matches    []MarketThreshold `json:"matches,omitempty"`
 
+	// Set both alongside Value and Previous. Crossing rules compare these
+	// signed values in millionths of Unit, without parsing the display strings.
 	ValueMicros    int64 `json:"-"`
 	PreviousMicros int64 `json:"-"`
 }

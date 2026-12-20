@@ -83,20 +83,62 @@ func NewFeed(origin string) (*Feed, error) {
 	}}, nil
 }
 
-// Run holds at most one connection and resets crossing baselines after loss.
+// Run uses one socket for low-latency updates. The HTTP poll and baselines
+// survive reconnects as long as each pair still has fresh observations.
 func (f *Feed) Run(ctx context.Context, onDisconnect func(), emit func(event.Event)) {
-	for ctx.Err() == nil {
-		_ = f.connected(ctx, emit)
+	updates := make(chan struct{}, 1)
+	disconnected := make(chan struct{}, 1)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for ctx.Err() == nil {
+			f.watch(ctx, updates)
+			if ctx.Err() != nil {
+				return
+			}
+			select {
+			case disconnected <- struct{}{}:
+			default:
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}()
+	defer func() { <-stopped; f.usd.Store(nil) }()
+	history := make(observations)
+	refresh := func() {
+		current := f.snapshot(ctx)
 		if ctx.Err() != nil {
 			return
 		}
-		onDisconnect()
-		timer := time.NewTimer(2 * time.Second)
+		now := time.Now()
+		history.update(current, now, emit)
+		f.cacheUSD(current["ADA/USD"].payload, now)
+	}
+	tick := time.NewTicker(reconcile)
+	defer tick.Stop()
+	refresh()
+	var pending <-chan time.Time
+	for {
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return
-		case <-timer.C:
+		case <-disconnected:
+			onDisconnect()
+		case <-updates:
+			if pending == nil {
+				pending = time.After(refreshDelay)
+			}
+		case <-pending:
+			pending = nil
+			refresh()
+		case <-tick.C:
+			if pending == nil {
+				refresh()
+			}
 		}
 	}
 }
@@ -135,8 +177,7 @@ func (h observations) update(current map[string]observation, now time.Time, emit
 	}
 }
 
-func (f *Feed) connected(ctx context.Context, emit func(event.Event)) error {
-	defer f.usd.Store(nil)
+func (f *Feed) watch(ctx context.Context, updates chan<- struct{}) {
 	dialer := *websocket.DefaultDialer
 	dialer.HandshakeTimeout = 4 * time.Second
 	conn, response, err := dialer.DialContext(ctx, f.wsURL, nil)
@@ -144,72 +185,23 @@ func (f *Feed) connected(ctx context.Context, emit func(event.Event)) error {
 		if response != nil && response.Body != nil {
 			_ = response.Body.Close()
 		}
-		return err
+		return
 	}
-	updates := make(chan struct{}, 1)
-	stopped := make(chan struct{})
-	done := make(chan struct{})
-	defer func() { close(done); _ = conn.Close(); <-stopped }()
-	go func() {
-		defer close(stopped)
-		conn.SetReadLimit(64 << 10)
-		_ = conn.SetReadDeadline(time.Now().Add(75 * time.Second))
-		ping := conn.PingHandler()
-		conn.SetPingHandler(func(msg string) error {
-			_ = conn.SetReadDeadline(time.Now().Add(75 * time.Second))
-			return ping(msg)
-		})
-		for {
-			if _, _, err := conn.ReadMessage(); err != nil {
-				return
-			}
-			_ = conn.SetReadDeadline(time.Now().Add(75 * time.Second))
-			select {
-			case <-done:
-				return
-			case updates <- struct{}{}:
-			default:
-			}
-		}
-	}()
-
-	history := make(observations)
-	refresh := func() {
-		current := f.snapshot(ctx)
-		select {
-		case <-stopped:
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	conn.SetReadLimit(64 << 10)
+	renew := func() { _ = conn.SetReadDeadline(time.Now().Add(75 * time.Second)) }
+	ping := conn.PingHandler()
+	conn.SetPingHandler(func(msg string) error { renew(); return ping(msg) })
+	for ctx.Err() == nil {
+		renew()
+		if _, _, err := conn.ReadMessage(); err != nil {
 			return
-		default:
 		}
-		now := time.Now()
-		history.update(current, now, emit)
-		f.cacheUSD(current["ADA/USD"].payload, now)
-	}
-	refresh()
-	tick := time.NewTicker(reconcile)
-	defer tick.Stop()
-	timer := time.NewTimer(refreshDelay)
-	timer.Stop()
-	defer timer.Stop()
-	var pending <-chan time.Time
-	for {
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-stopped:
-			return errors.New("price stream disconnected")
-		case <-updates:
-			if pending == nil {
-				timer.Reset(refreshDelay)
-				pending = timer.C
-			}
-		case <-pending:
-			pending = nil
-			refresh()
-		case <-tick.C:
-			if pending == nil {
-				refresh()
-			}
+		case updates <- struct{}{}:
+		default:
 		}
 	}
 }

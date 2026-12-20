@@ -38,18 +38,19 @@ func TestMarketAssignmentWireFormat(t *testing.T) {
 	}
 }
 
-func TestMarketRulesRequireEnabledMainnetFeed(t *testing.T) {
+func TestMarketRulesRequireEnabledFeed(t *testing.T) {
 	b := newAcceptanceBundle(t)
 	r, err := New(b.options)
 	require.NoError(t, err)
 	price := Rule{ID: "alert", EventType: event.TypePriceThreshold, Market: &market.Rule{Pair: "ADA/USD", Direction: "above", Threshold: "0.45"}}
 	_, err = r.compileRule(price)
 	require.Error(t, err)
+	customer := localCustomer("alice")
+	price.Destination = "all"
+	customer.Filters = []Rule{price}
+	b.publish(t, 1, customer)
+	require.ErrorContains(t, r.StartContext(t.Context()), "market rules require Shai")
 	b.options.ShaiOrigin = "http://127.0.0.1"
-	for _, network := range []string{"", "preview", "preprod"} {
-		err = RunCloud(t.Context(), CloudOptions{Network: network}, b.options, nil)
-		require.ErrorContains(t, err, "mainnet")
-	}
 	r, err = New(b.options)
 	require.NoError(t, err)
 	_, err = r.compileRule(price)
@@ -285,4 +286,56 @@ func TestSharedMarketFeed(t *testing.T) {
 	}
 	require.Equal(t, before, prices.Load())
 	require.EqualValues(t, 1, connections.Load())
+}
+
+func TestCloudShaiAcrossNetworks(t *testing.T) {
+	for _, network := range []string{"mainnet", "preview", "preprod"} {
+		t.Run(network, func(t *testing.T) {
+			const id = "0123456789abcdef0123456789abcdef"
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			var applied atomic.Bool
+			customer := localCustomer("alice")
+			customer.Filters = []Rule{
+				{ID: "price", EventType: event.TypePriceThreshold, Market: &market.Rule{Pair: "ADA/USD", Direction: "above", Threshold: "0.45"}, Destination: "all"},
+				{ID: "spread", EventType: event.TypePriceSpread, Market: &market.Rule{Pair: "NIGHT/ADA", Direction: "above", Threshold: "0.5", InputADA: 1000}, Destination: "all"},
+			}
+			raw, err := json.Marshal(customer)
+			require.NoError(t, err)
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/worker/v1/register":
+					var registration cloudRegistration
+					if json.NewDecoder(r.Body).Decode(&registration) != nil || registration.Network != network {
+						t.Error("wrong worker network")
+					}
+					_ = json.NewEncoder(w).Encode(cloudLeaseResponse{Network: network, ID: id, Token: "assigned", Generation: 1, LeaseMS: 20000})
+				case "/worker/v1/" + id + "/configuration":
+					_ = json.NewEncoder(w).Encode(cloudConfiguration{
+						Network:   network,
+						Manifest:  Manifest{Generation: 1, Customers: []CustomerRef{{ID: "alice", Revision: 1, File: "alice.json"}}},
+						Customers: map[string]json.RawMessage{"alice.json": raw},
+					})
+				case "/worker/v1/" + id + "/applied":
+					var ack struct {
+						Generation uint64
+						Rejected   bool
+					}
+					applied.Store(json.NewDecoder(r.Body).Decode(&ack) == nil && ack.Generation == 1 && !ack.Rejected)
+					cancel()
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer api.Close()
+			err = RunCloud(ctx, CloudOptions{Network: network, APIOrigin: api.URL, EnrollmentToken: strings.Repeat("t", 32)}, Options{ShaiOrigin: api.URL}, func(ctx context.Context, r *Router) (func() error, error) {
+				if err := r.StartContext(ctx); err != nil {
+					return nil, err
+				}
+				return r.Stop, nil
+			})
+			require.NoError(t, err)
+			require.True(t, applied.Load())
+		})
+	}
 }

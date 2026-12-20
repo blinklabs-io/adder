@@ -398,6 +398,9 @@ func (r *Router) loadCustomer(ref CustomerRef, budget *preparationBudget) (*prep
 		}
 		matcher, err := r.compileRule(rule)
 		if err != nil {
+			if market.IsEvent(rule.EventType) || rule.Market != nil {
+				return nil, fmt.Errorf("rule %s: %w", rule.ID, err)
+			}
 			return nil, fmt.Errorf("rule %s: invalid event criteria", rule.ID)
 		}
 		for _, spec := range p.specs {

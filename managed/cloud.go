@@ -314,9 +314,6 @@ func (c cloudClient) maintainLease(ctx context.Context, path, token string, unti
 // RunCloud manages one process incarnation and reconciles assignments until shutdown or lease loss.
 // start must start routing and return its shutdown callback; it receives the initialized router.
 func RunCloud(ctx context.Context, opt CloudOptions, options Options, start func(context.Context, *Router) (func() error, error)) (err error) {
-	if options.ShaiOrigin != "" && opt.Network != "mainnet" {
-		return errors.New("market alerts require an explicit mainnet worker")
-	}
 	client, err := newCloudClient(opt)
 	if err != nil {
 		return err
