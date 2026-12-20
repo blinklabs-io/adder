@@ -49,6 +49,13 @@ func TestAddressDirection(t *testing.T) {
 		require.Regexp(t, "7.8 tADA.*possible change", message)
 		tx.Outputs[0], tx.Outputs[1] = tx.Outputs[1], tx.Outputs[0]
 	}
+	sender, err := common.NewAddress(mine)
+	require.NoError(t, err)
+	stake := sender.StakeAddress()
+	require.NotNil(t, stake)
+	for _, watched := range [][]string{{stake.String(), other.String()}, {other.String(), stake.String()}} {
+		require.Contains(t, watchedTransfer(tx, watched, "tADA"), "2 tADA")
+	}
 	both := []string{mine, other.String()}
 	require.Contains(t, watchedTransfer(tx, both, "tADA"), "2 tADA")
 	require.Empty(t, watchedTransfer(tx, []string{mine, mine}, "tADA"))

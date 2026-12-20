@@ -177,6 +177,9 @@ func (c *ChainSync) StartContext(ctx context.Context) error {
 }
 
 func (c *ChainSync) start(ctx context.Context) error {
+	if err := validateResolvers(c.blockfrostURL, c.kupoUrl); err != nil {
+		return err
+	}
 	if err := c.ensureStateStore(); err != nil {
 		return err
 	}

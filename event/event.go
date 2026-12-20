@@ -51,14 +51,14 @@ type matchedFilters struct {
 	addresses []string
 }
 
-// WithMatchedFilters attaches display labels to one destination's event copy.
+// WithMatchedFilters attaches filter labels and watched addresses to one destination's event copy.
 // They are delivery metadata and must never change the source event JSON.
 func (e Event) WithMatchedFilters(labels string, addresses []string) Event {
 	e.matchedFilters = &matchedFilters{labels, addresses}
 	return e
 }
 
-// MatchedFilters returns the filter labels attached by the managed router.
+// MatchedFilters returns the filter labels and watched addresses attached by the managed router.
 func (e Event) MatchedFilters() (string, []string) {
 	if e.matchedFilters == nil {
 		return "", nil

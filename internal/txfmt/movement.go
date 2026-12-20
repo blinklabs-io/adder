@@ -65,7 +65,10 @@ func watchedTransfer(tx event.TransactionEvent, watched []string, unit string) s
 		return ""
 	}
 	from := tx.ResolvedInputs[0].Address().String()
-	if !slices.Contains(watched, from) {
+	isWatched := func(out ledger.TransactionOutput) bool {
+		return slices.ContainsFunc(watched, func(address string) bool { return matchesAddress(out, address) })
+	}
+	if !isWatched(tx.ResolvedInputs[0]) {
 		return ""
 	}
 	var spent, sent, returned big.Int
@@ -85,7 +88,7 @@ func watchedTransfer(tx event.TransactionEvent, watched []string, unit string) s
 			returned.Add(&returned, output.Amount())
 			continue
 		}
-		if to != "" && to != addr {
+		if (to == "" && !isWatched(output)) || (to != "" && to != addr) {
 			return ""
 		}
 		to = addr
@@ -93,7 +96,7 @@ func watchedTransfer(tx event.TransactionEvent, watched []string, unit string) s
 	}
 	total := new(big.Int).Add(&sent, &returned)
 	total.Add(total, new(big.Int).SetUint64(tx.Fee))
-	if sent.Sign() == 0 || !slices.Contains(watched, to) || !spent.IsUint64() || spent.Cmp(total) != 0 {
+	if sent.Sign() == 0 || !spent.IsUint64() || spent.Cmp(total) != 0 {
 		return ""
 	}
 	message := fmt.Sprintf("*%s* moved from `%s` to `%s`.",

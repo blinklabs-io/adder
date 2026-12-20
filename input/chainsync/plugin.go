@@ -18,6 +18,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -122,14 +124,29 @@ func init() {
 	)
 }
 
+func validateResolvers(blockfrost, kupo string) error {
+	if blockfrost == "" {
+		return nil
+	}
+	if kupo != "" {
+		return errors.New("blockfrost-url and kupo-url are mutually exclusive; set chainsync kupo-url to an empty string to override KUPO_URL")
+	}
+	if err := plugin.ValidateHTTPURL(blockfrost); err != nil {
+		return fmt.Errorf("blockfrost-url: %w", err)
+	}
+	u, err := url.Parse(blockfrost)
+	if err != nil || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || !strings.HasSuffix(strings.TrimSuffix(u.EscapedPath(), "/"), "/api/v0") {
+		return errors.New("blockfrost-url requires a base URL ending in /api/v0 without credentials, query or fragment")
+	}
+	if u.Scheme != "https" && !net.ParseIP(u.Hostname()).IsLoopback() {
+		return errors.New("blockfrost-url requires HTTPS or literal loopback HTTP")
+	}
+	return nil
+}
+
 func newFromOptions(values plugin.Options) (plugin.ManagedPlugin, error) {
-	if endpoint := values.String("blockfrost-url"); endpoint != "" {
-		if values.String("kupo-url") != "" {
-			return nil, errors.New("choose one transaction input resolver")
-		}
-		if err := plugin.ValidateHTTPURL(endpoint); err != nil {
-			return nil, fmt.Errorf("blockfrost-url: %w", err)
-		}
+	if err := validateResolvers(values.String("blockfrost-url"), values.String("kupo-url")); err != nil {
+		return nil, err
 	}
 	if endpoint := values.String("kupo-url"); endpoint != "" {
 		if err := plugin.ValidateHTTPURL(endpoint); err != nil {

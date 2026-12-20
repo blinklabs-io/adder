@@ -9,6 +9,7 @@ import (
 	"fmt"
 
 	"github.com/blinklabs-io/adder/event"
+	"github.com/blinklabs-io/adder/internal/txfmt"
 )
 
 // Text renders one Cardano event for a Slack incoming webhook.
@@ -32,8 +33,11 @@ func Text(evt event.Event) (string, error) {
 		if !ok || !ctxOK {
 			return "", errors.New("invalid transaction event for Slack output")
 		}
-		if labels, addresses := evt.MatchedFilters(); labels != "" && (ctx.NetworkMagic == 1 || ctx.NetworkMagic == 2 || ctx.NetworkMagic == 764824073) {
-			return transactionText(ctx, payload, labels, addresses)
+		if labels, addresses := evt.MatchedFilters(); labels != "" {
+			text, err := transactionText(ctx, payload, labels, addresses)
+			if !errors.Is(err, txfmt.ErrUnknownNetwork) {
+				return text, err
+			}
 		}
 		return fmt.Sprintf("Cardano transaction %s (block %d, slot %d)\nFee: %d lovelace",
 			ctx.TransactionHash, ctx.BlockNumber, ctx.SlotNumber, payload.Fee), nil

@@ -5,11 +5,13 @@ package chainsync
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/blinklabs-io/adder/plugin"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	"github.com/stretchr/testify/require"
@@ -62,5 +64,49 @@ func TestResolveBlockfrostSpendingInputs(t *testing.T) {
 			assets := outputs[0].Assets()
 			require.Equal(t, "123", assets.Asset(assets.Policies()[0], []byte{1}).String())
 		})
+	}
+}
+
+func TestBlockfrostResolverOptions(t *testing.T) {
+	for _, tc := range []struct{ base, kupo, reason string }{
+		{"http://example.com/api/v0", "", "HTTPS"},
+		{"https://example.com", "", "/api/v0"},
+		{"https://example.com/api/v0", "http://localhost:1442", "kupo-url"},
+		{"http://127.0.0.1:9999/api/v0/", "", ""},
+		{"https://example.com/prefix/api/v0", "", ""},
+	} {
+		_, err := plugin.GetPlugin(plugin.PluginTypeInput, "chainsync", map[string]any{"blockfrost-url": tc.base, "kupo-url": tc.kupo})
+		if tc.reason == "" {
+			require.NoError(t, err)
+			continue
+		}
+		require.ErrorContains(t, err, tc.reason)
+		c := New(WithBlockfrostURL(tc.base), WithKupoUrl(tc.kupo))
+		require.ErrorContains(t, c.StartContext(t.Context()), tc.reason)
+	}
+}
+
+func TestBlockfrostLookupErrors(t *testing.T) {
+	hash := strings.Repeat("a", 64)
+	input, err := shelley.NewShelleyTransactionInput(hash, 1)
+	require.NoError(t, err)
+	lookup := func(endpoint string) error {
+		_, err := resolveBlockfrost(t.Context(), endpoint+"/api/v0", hash, []ledger.TransactionInput{input})
+		return err
+	}
+	for _, reason := range []string{"read", "decode"} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if reason == "read" {
+				w.Header().Set("Content-Length", "10")
+			}
+			_, _ = w.Write([]byte("{"))
+		}))
+		err := lookup(srv.URL)
+		srv.Close()
+		require.ErrorContains(t, err, reason)
+		err = lookup(srv.URL + "/private")
+		require.ErrorContains(t, err, "transaction input lookup failed")
+		require.ErrorAs(t, err, new(*net.OpError))
+		require.NotContains(t, err.Error(), "private")
 	}
 }

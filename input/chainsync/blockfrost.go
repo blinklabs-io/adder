@@ -54,7 +54,12 @@ func resolveBlockfrost(ctx context.Context, base, hash string, inputs []ledger.T
 	// #nosec G704 -- only operator configuration and a ledger transaction hash form this URL.
 	res, err := client.Do(req)
 	if err != nil {
-		return nil, errors.New("transaction input lookup failed")
+		// url.Error includes the configured endpoint, which can contain private paths.
+		var requestErr *url.Error
+		if errors.As(err, &requestErr) {
+			err = requestErr.Err
+		}
+		return nil, fmt.Errorf("transaction input lookup failed: %w", err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
@@ -62,14 +67,20 @@ func resolveBlockfrost(ctx context.Context, base, hash string, inputs []ledger.T
 	}
 	const limit = 4 << 20
 	data, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
-	if err != nil || len(data) > limit {
+	if err != nil {
+		return nil, fmt.Errorf("read input response: %w", err)
+	}
+	if len(data) > limit {
 		return nil, errors.New("invalid input response size")
 	}
 	var result struct {
 		Hash   string        `json:"hash"`
 		Inputs []spentOutput `json:"inputs"`
 	}
-	if err = json.Unmarshal(data, &result); err != nil || result.Hash != hash {
+	if err = json.Unmarshal(data, &result); err != nil {
+		return nil, fmt.Errorf("decode input response: %w", err)
+	}
+	if result.Hash != hash {
 		return nil, errors.New("input response transaction mismatch")
 	}
 	type ref struct {

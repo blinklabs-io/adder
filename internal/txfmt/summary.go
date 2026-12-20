@@ -13,6 +13,9 @@ import (
 	"github.com/blinklabs-io/adder/internal/cardanofmt"
 )
 
+// ErrUnknownNetwork indicates that no display currency or explorer is known.
+var ErrUnknownNetwork = errors.New("unknown Cardano network for notification")
+
 var hashPattern = regexp.MustCompile("^[a-f0-9]{64}$")
 
 // Summary contains display values derived from one address-filtered event.
@@ -32,7 +35,7 @@ func Summarize(match event.TransactionContext, tx event.TransactionEvent, watche
 	case 2:
 		network, prefix, unit = "Preview", "preview.", "tADA"
 	default:
-		return Summary{}, errors.New("unknown Cardano network for notification")
+		return Summary{}, ErrUnknownNetwork
 	}
 	if !hashPattern.MatchString(match.TransactionHash) {
 		return Summary{}, errors.New("invalid transaction hash for notification")
