@@ -78,3 +78,15 @@ func TestCloudRejectsLocalConfigurationBeforeEnrollment(t *testing.T) {
 		require.ErrorContains(t, runCloudManaged(resolved), "assignments select destinations")
 	}
 }
+
+func TestShaiOriginIndependentOfChainSyncNetwork(t *testing.T) {
+	previous, origin := cfg, managedOptions.ShaiOrigin
+	cfg = config.New()
+	managedOptions.ShaiOrigin = "https://prices.example"
+	t.Cleanup(func() { cfg = previous; managedOptions.ShaiOrigin = origin })
+	for _, options := range []map[string]any{nil, {"network": "preview"}, {"network": "preprod"}, {"network-magic": uint(2)}} {
+		resolved, err := plugin.ResolveConfig(map[string]map[string]map[string]any{"input": {"chainsync": options}}, nil, func(string) (string, bool) { return "", false })
+		require.NoError(t, err)
+		require.NoError(t, validateManagedInput(resolved))
+	}
+}

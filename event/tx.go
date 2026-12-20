@@ -16,6 +16,7 @@ package event
 
 import (
 	"encoding/json"
+	"time"
 
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -29,7 +30,15 @@ type TransactionContext struct {
 	NetworkMagic    uint32 `json:"networkMagic"`
 }
 
+// ADAUSDQuote is a Shai estimate in millionths of a US dollar per ADA.
+type ADAUSDQuote struct {
+	Micros     int64
+	ObservedAt time.Time
+}
+
 type TransactionEvent struct {
+	// Only attached to managed notification copies. It is not ledger data.
+	ADAUSD          *ADAUSDQuote                  `json:"-"`
 	Transaction     ledger.Transaction            `json:"-"`
 	Witnesses       lcommon.TransactionWitnessSet `json:"witnesses,omitempty"`
 	Withdrawals     map[string]uint64             `json:"withdrawals,omitempty"`

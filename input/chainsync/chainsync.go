@@ -87,6 +87,7 @@ type ChainSync struct {
 	oConn              *ouroboros.Connection
 	status             *ChainSyncStatus
 	dialFamily         string
+	blockfrostURL      string
 	kupoUrl            string
 	network            string
 	socketPath         string
@@ -176,6 +177,9 @@ func (c *ChainSync) StartContext(ctx context.Context) error {
 }
 
 func (c *ChainSync) start(ctx context.Context) error {
+	if err := validateResolvers(c.blockfrostURL, c.kupoUrl); err != nil {
+		return err
+	}
 	if err := c.ensureStateStore(); err != nil {
 		return err
 	}
@@ -633,7 +637,7 @@ func (c *ChainSync) handleRollForward(
 		resolvedInputs, err := resolveTransactionInputs(transaction, c)
 		if err != nil {
 			slog.Error(
-				"failed to resolve transaction inputs via Kupo, emitting without resolved inputs",
+				"failed to resolve transaction inputs, emitting without resolved inputs",
 				"err",
 				err,
 			)
@@ -770,7 +774,7 @@ func (c *ChainSync) handleBlockFetchBlock(
 		resolvedInputs, err := resolveTransactionInputs(transaction, c)
 		if err != nil {
 			slog.Error(
-				"failed to resolve transaction inputs via Kupo, emitting without resolved inputs",
+				"failed to resolve transaction inputs, emitting without resolved inputs",
 				"err",
 				err,
 			)
@@ -977,12 +981,14 @@ func getKupoClient(c *ChainSync) (*kugo.Client, error) {
 	return k, nil
 }
 
-// resolveTransactionInputs resolves the transaction inputs by using the
-// Kupo client and fetching the corresponding transaction outputs.
+// resolveTransactionInputs uses one operator-configured source per network.
 func resolveTransactionInputs(
 	transaction ledger.Transaction,
 	c *ChainSync,
 ) ([]ledger.TransactionOutput, error) {
+	if c.blockfrostURL != "" {
+		return resolveBlockfrost(c.Context(), c.blockfrostURL, transaction.Hash().String(), transaction.Inputs())
+	}
 	var resolvedInputs []ledger.TransactionOutput
 
 	// Use Kupo client to resolve inputs if available

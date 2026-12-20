@@ -35,6 +35,7 @@ var (
 
 func bindManagedFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&cloudAPIOrigin, "cloud-api-origin", "", "enroll in Adder Cloud and pull assigned configuration")
+	fs.StringVar(&managedOptions.ShaiOrigin, "shai-origin", os.Getenv("ADDER_SHAI_ORIGIN"), "enable market alerts from a trusted Shai origin")
 	fs.StringVar(&managedOptions.ConfigDir, "managed-config-dir", "", "enable managed routing using this configuration directory")
 	fs.StringVar(&managedOptions.CredentialsDir, "managed-credentials-dir", "", "restricted managed credential directory")
 	fs.StringVar(&managedOptions.LogDir, "managed-log-dir", "", "trusted local managed event file directory")

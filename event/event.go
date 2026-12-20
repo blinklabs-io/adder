@@ -43,6 +43,27 @@ type Event struct {
 	// A filter that constructs a replacement event must carry this value from
 	// its source if the replacement should retain the source's pipeline timing.
 	pipelineIngressTime time.Time
+	matchedFilters      *matchedFilters
+}
+
+type matchedFilters struct {
+	labels    string
+	addresses []string
+}
+
+// WithMatchedFilters attaches filter labels and watched addresses to one destination's event copy.
+// They are delivery metadata and must never change the source event JSON.
+func (e Event) WithMatchedFilters(labels string, addresses []string) Event {
+	e.matchedFilters = &matchedFilters{labels, addresses}
+	return e
+}
+
+// MatchedFilters returns the filter labels and watched addresses attached by the managed router.
+func (e Event) MatchedFilters() (string, []string) {
+	if e.matchedFilters == nil {
+		return "", nil
+	}
+	return e.matchedFilters.labels, e.matchedFilters.addresses
 }
 
 // WithPipelineIngressTime returns a copy with the pipeline entry time set.

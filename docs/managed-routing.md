@@ -14,7 +14,9 @@ Upgrade the API in mainnet-only mode first. For existing workers and bodyless re
 
 The CLI registers at `POST /worker/v1/register` with the resolved ChainSync network and magic, for example `{"network":"preview","network_magic":2}`. It rejects conflicting overrides. Registration and every configuration must echo the same network. Use a different enrollment credential for each network.
 
-It uses the returned worker ID and bearer token for `POST heartbeat`, `GET configuration` and `POST applied` under `/worker/v1/{id}/`. The configuration contains the manifest plus customer and credential maps keyed by filename. These stay in memory. An empty assignment is valid. Local log destinations use `--managed-log-dir` or a temporary directory removed on shutdown.
+It uses the returned worker ID and bearer token for `POST heartbeat`, `GET configuration` and `POST applied` under `/worker/v1/{id}/`. The configuration contains the manifest plus customer and credential maps keyed by filename. These stay in memory. An empty assignment is valid. Log destinations use `--managed-log-dir` or a temporary directory removed on shutdown.
+
+When registration returns `X-Adder-Local-Matches: 1`, Adder also posts the newest match per account and rule to `POST /worker/v1/{id}/matches`. This best-effort path flushes every two seconds, holds up to 256 pending keys and summarizes events over 64 KiB. A full queue or memory budget drops the new preview and increments `local_dropped`. Removing or replacing an assignment discards its queued reports and cancels any active report. Webhooks and heartbeats run independently. Set `--managed-log-dir` explicitly to keep writing the fallback `local-log` file as well.
 
 Heartbeats run independently of reloads, every five seconds or halfway through the remaining lease if sooner. The worker discards superseded assignments before switching routes. A failed reload retains the previous configuration. A missed renewal retries while the lease is valid. When the lease expires, the worker stops new attempts, cancels in-flight deliveries and exits. A receiver may already have processed a canceled request, so its outcome is uncertain. A supervisor must restart the worker to register again.
 
@@ -91,9 +93,55 @@ The registry currently contains 22 output names: the `aws` package registers bot
 | Output | Managed disposition |
 | --- | --- |
 | `log` | Enabled for trusted local JSON append files whose basename starts with the owning customer ID followed by a dot (for example, `u1.events.jsonl`). The actual file open is confined and verifies regular-file identity. No arbitrary output paths or stdout payload destinations. |
-| `webhook` | Enabled for one target, `adder` or `discord` format, instance-owned credentials, confined transport, authority quota and bounded retries. Redirects, environment proxies, private/reserved destinations and DNS changes into denied addresses are rejected. `state-path`, TLS verification bypass and undeclared options are rejected. |
-| `slack`, `telegram`, `discord`, `matrix`, `signal`, `push` | Rejected: bot/server lifecycle, multi-target sending or provider-account quota needs a dedicated adapter. |
+| `webhook` | Enabled for one target, `adder`, `discord`, `slack` or `telegram` format, instance-owned credentials, confined transport, authority quota and bounded retries. Slack requires at least 1000 ms between requests and uses the Slack output’s Cardano event text. Redirects, environment proxies, private/reserved destinations and DNS changes into denied addresses are rejected. `state-path`, TLS verification bypass and undeclared options are rejected. |
+| `slack`, `telegram`, `discord`, `matrix`, `signal`, `push` | Standalone plugins rejected: bot/server lifecycle, multi-target sending or provider-account quota needs a dedicated adapter. |
 | `sns`, `sqs`, `pubsub`, `s3`, `kafka`, `nats`, `mqtt`, `rabbitmq`, `redis`, `postgres`, `clickhouse`, `elasticsearch` | Rejected: SDK/broker buffers, retries, endpoint discovery, credentials and quota boundaries need a dedicated adapter. |
 | `notify`, `notify-json` | Rejected: desktop and file side effects are not customer-isolated. |
 
 Future output adapters must establish lifecycle, allowed events, fanout, retained buffers, rate limits, credentials, target restrictions and observable outcomes. The registry alone is not a hot-reload capability claim.
+
+## Telegram delivery
+
+Use the `webhook` plugin with `format: telegram`. Allow `api.telegram.org` and
+store the [sendMessage](https://core.telegram.org/bots/api#sendmessage)
+URL ending in `/bot<TOKEN>/sendMessage?chat_id=<CHAT_ID>` as a credential.
+Adder posts plain text to one chat, spaces managed requests at least three
+seconds apart per host and honors Telegram's `retry_after`. No bot polling runs.
+
+## Transaction alerts
+
+Allow each selected host on the API and every
+assigned worker. Customers save their own incoming webhook. Alerts use the
+matching filter names, falling back to rule IDs. Each destination gets one
+notification per matching event. Local keeps the latest match per filter.
+
+For a simple ADA transfer between two watched addresses, the alert shows
+the amount, any return to the sender and the fee. Up to five filter names
+appear. All matching address filters count when determining direction.
+
+For direction and change, set `--input-chainsync-blockfrost-url` to a trusted
+Dingo HTTPS base ending in `/api/v0` on the worker’s network. HTTP is allowed
+on literal loopback addresses. Set ChainSync’s `kupo-url` to `""` if `KUPO_URL`
+is set globally. It adds one synchronous lookup per transaction with spending inputs
+(3 s timeout, 4 MiB response limit). Measure sync lag before enabling it on busy
+networks. Missing inputs can hide spend-only matches. An output alone cannot
+distinguish a payment from change.
+
+## Shai alerts
+
+Set `--shai-origin` or `ADDER_SHAI_ORIGIN` on any worker that receives market
+rules. Use a trusted HTTPS origin or loopback HTTP for tests. Registration advertises a configured feed with the optional
+`X-Adder-Shai: 1` header. This flag does not indicate feed health. Market data comes
+from Shai independently of the worker’s ChainSync network. Preview and Preprod
+workers can follow the same mainnet prices and pools. Workers without a feed
+reject market assignments.
+
+One WebSocket at `/ws/prices` triggers shared lookups. HTTP polling continues
+every 15 seconds even when the socket is down. Each pair starts a new baseline
+after 45 seconds without a valid observation. A crossing triggers an alert. Spread
+estimates include both pool fees and a fixed 5.28 ADA execution and network
+cost. They are estimates for the specified trade size.
+
+Mainnet transaction alerts can include an estimated USD value using the
+shared Shai feed. Missing or stale quotes, historical events and testnet
+transfers omit the estimate. Raw transaction JSON stays unchanged.

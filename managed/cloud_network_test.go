@@ -52,6 +52,9 @@ func TestCloudRejectsWrongNetworkBeforeStart(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/worker/v1/register" {
+					if r.Header.Get("X-Adder-Shai") != "" {
+						t.Error("advertised an unconfigured feed")
+					}
 					var req cloudRegistration
 					if json.NewDecoder(r.Body).Decode(&req) != nil || req.Network != "preview" || req.Magic != 2 {
 						t.Error("wrong enrollment request")

@@ -737,3 +737,49 @@ func TestManagedRateLimitGroupDoesNotBlockAnotherOrigin(t *testing.T) {
 	require.Equal(t, uint64(3), r.Status().Counters.SubmittedToPlugin)
 	require.Equal(t, uint64(3), r.Status().Counters.UnknownOutcomes)
 }
+
+func TestManagedSlackWebhookTransaction(t *testing.T) {
+	b := newAcceptanceBundle(t)
+	got := make(chan []byte, 1)
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" {
+			t.Error("expected a Slack JSON POST")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		got <- body
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer sink.Close()
+	c := localCustomer("alice")
+	d := b.webhook(t, c.ID, "notifications", sink.URL, 1)
+	d.Options["format"] = "slack"
+	d.IntervalMS = 2000
+	c.Filters = []Rule{
+		{ID: "wallet", Name: "Bursa Preview", EventType: event.TypeTransaction, Destination: "all"},
+		{ID: "second", Name: "Another filter", EventType: event.TypeTransaction, Destination: "notifications"},
+		{ID: "other", Name: "No match", EventType: event.TypeBlock, Destination: "all"},
+	}
+	c.Destinations = []Destination{d}
+	b.publish(t, 1, c)
+	r := b.start(t, nil)
+	hash := strings.Repeat("a", 64)
+	r.dispatch(event.Event{Type: event.TypeTransaction, Context: event.TransactionContext{TransactionHash: hash, NetworkMagic: 2, BlockNumber: 912, SlotNumber: 5162}, Payload: event.TransactionEvent{Fee: 200000}})
+	select {
+	case raw := <-got:
+		var msg struct {
+			Text string `json:"text"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &msg))
+		require.Contains(t, msg.Text, "Bursa Preview, Another filter")
+		require.NotContains(t, msg.Text, "No match")
+		require.Contains(t, msg.Text, "*Block*  912")
+		require.Contains(t, msg.Text, "0.2 tADA")
+		require.Contains(t, msg.Text, "https://preview.cardanoscan.io/transaction/"+hash+"|View in Explorer")
+		b.diagnostics.await(t, func(records []routeRecord) bool { return countAction(records, "submitted_to_plugin", c.ID) == 1 })
+		require.Equal(t, uint64(1), r.Status().Counters.SubmittedToPlugin)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no Slack notification")
+	}
+}

@@ -19,13 +19,19 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/blinklabs-io/adder/event"
 	"github.com/blinklabs-io/adder/filter/cardano"
 	"github.com/blinklabs-io/adder/internal/restrictedfile"
+	"github.com/blinklabs-io/adder/market"
+	"github.com/blinklabs-io/gouroboros/ledger"
 )
 
 // Options sets operator policy independently of customer configuration.
 type Options struct {
+	ShaiOrigin           string
 	MaxQueueRetainedSize int64
 	ConfigDir            string
 	CredentialsDir       string
@@ -141,6 +147,8 @@ type credential struct {
 
 // Rule chooses all destinations or one destination ID for a canonical event type.
 type Rule struct {
+	Market      *market.Rule     `json:"market,omitempty"`
+	Name        string           `json:"name,omitempty"`
 	ID          string           `json:"id"`
 	EventType   string           `json:"event_type"`
 	Criteria    cardano.Criteria `json:"criteria,omitempty"`
@@ -149,8 +157,27 @@ type Rule struct {
 
 type compiledRule struct {
 	Rule
-	matcher *cardano.Matcher
+	match func(event.Event) bool
 }
+
+func (r *Router) compileRule(rule Rule) (func(event.Event) bool, error) {
+	if market.IsEvent(rule.EventType) {
+		c := rule.Criteria
+		if r.feed == nil || rule.Market == nil || len(c.Addresses)+len(c.PoolIDs)+len(c.DRepIDs)+len(c.Policies)+len(c.AssetFingerprints) != 0 {
+			return nil, errors.New("market rules require Shai and exclusively market criteria")
+		}
+		return market.Compile(rule.EventType, *rule.Market)
+	}
+	if rule.Market != nil {
+		return nil, errors.New("market criteria on a chain event")
+	}
+	matcher, err := cardano.Compile(rule.EventType, rule.Criteria)
+	if err != nil {
+		return nil, err
+	}
+	return matcher.Match, nil
+}
+
 type preparedCustomer struct {
 	credentials map[CredentialRef][32]byte
 	config      Customer
@@ -343,6 +370,10 @@ func (r *Router) loadCustomer(ref CustomerRef, budget *preparationBudget) (*prep
 		if err := r.validateDestination(c.ID, d, values); err != nil {
 			return nil, fmt.Errorf("destination %s: %w", d.ID, err)
 		}
+		// A group chat allows at most twenty messages a minute.
+		if d.Plugin == "webhook" && d.Options["format"] == "telegram" {
+			d.IntervalMS = max(d.IntervalMS, 3000)
+		}
 		b, err := json.Marshal(struct {
 			Config Destination    `json:"config"`
 			Values map[string]any `json:"values"`
@@ -358,11 +389,18 @@ func (r *Router) loadCustomer(ref CustomerRef, budget *preparationBudget) (*prep
 			return nil, errors.New("invalid or duplicate rule ID")
 		}
 		rules[rule.ID] = true
+		rule.Name = strings.TrimSpace(rule.Name)
+		if utf8.RuneCountInString(rule.Name) > 64 || strings.IndexFunc(rule.Name, unicode.IsControl) >= 0 {
+			return nil, errors.New("invalid filter name")
+		}
 		if rule.Destination != "all" && p.specs[rule.Destination].config.ID == "" {
 			return nil, errors.New("rule references an unknown destination")
 		}
-		matcher, err := cardano.Compile(rule.EventType, rule.Criteria)
+		matcher, err := r.compileRule(rule)
 		if err != nil {
+			if market.IsEvent(rule.EventType) || rule.Market != nil {
+				return nil, fmt.Errorf("rule %s: %w", rule.ID, err)
+			}
 			return nil, fmt.Errorf("rule %s: invalid event criteria", rule.ID)
 		}
 		for _, spec := range p.specs {
@@ -372,6 +410,14 @@ func (r *Router) loadCustomer(ref CustomerRef, budget *preparationBudget) (*prep
 			if !supports(spec.config.Plugin, rule.EventType) {
 				return nil, errors.New("plugin does not support selected event type")
 			}
+		}
+		// Notification direction uses the same canonical addresses as the matcher.
+		for i, raw := range rule.Criteria.Addresses {
+			address, err := ledger.NewAddress(raw)
+			if err != nil {
+				return nil, fmt.Errorf("rule %s: invalid address", rule.ID)
+			}
+			rule.Criteria.Addresses[i] = address.String()
 		}
 		p.rules = append(p.rules, compiledRule{rule, matcher})
 	}

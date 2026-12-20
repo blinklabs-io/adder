@@ -264,3 +264,27 @@ func TestManagedNumericPortAliasesShareQuota(t *testing.T) {
 		require.Equal(t, expected, quotaAuthority(parsed))
 	}
 }
+
+func TestTelegramRetryAfterPausesSharedGroup(t *testing.T) {
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"ok":false,"parameters":{"retry_after":30}}`)
+	}))
+	defer sink.Close()
+	b := newAcceptanceBundle(t)
+	r, err := New(b.options)
+	require.NoError(t, err)
+	group := &limitGroup{interval: 3 * time.Second}
+	transport := r.transport(group)
+	defer transport.base.CloseIdleConnections()
+	transport.telegram = true
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, sink.URL, nil)
+	require.NoError(t, err)
+	before := time.Now()
+	res, err := transport.RoundTrip(req)
+	require.NoError(t, err)
+	require.NoError(t, res.Body.Close())
+	require.Equal(t, http.StatusTooManyRequests, res.StatusCode)
+	require.Equal(t, http.NoBody, res.Body)
+	require.True(t, group.next.After(before.Add(29*time.Second)), "ignored Telegram retry_after")
+}

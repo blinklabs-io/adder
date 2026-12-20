@@ -7,7 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -15,12 +17,14 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/adder/event"
+	"github.com/blinklabs-io/adder/market"
 	"github.com/blinklabs-io/adder/plugin"
 )
 
 // Counters distinguish admission, rule matches, plugin submission and loss.
 type Counters struct {
 	InputDropped       uint64 `json:"input_dropped"`
+	LocalDropped       uint64 `json:"local_dropped"`
 	Matched            uint64 `json:"matched"`
 	DestinationDropped uint64 `json:"destination_dropped"`
 	SubmittedToPlugin  uint64 `json:"submitted_to_plugin"`
@@ -30,11 +34,11 @@ type Counters struct {
 	DiagnosticDropped  uint64 `json:"diagnostic_dropped"`
 }
 
-type counterSet struct{ inputDropped, matched, destinationDropped, submitted, pluginErrors, unknown, canceled, diagnosticDropped atomic.Uint64 }
+type counterSet struct{ inputDropped, localDropped, matched, destinationDropped, submitted, pluginErrors, unknown, canceled, diagnosticDropped atomic.Uint64 }
 
 func (c *counterSet) value() Counters {
 	return Counters{
-		InputDropped: c.inputDropped.Load(), Matched: c.matched.Load(),
+		InputDropped: c.inputDropped.Load(), LocalDropped: c.localDropped.Load(), Matched: c.matched.Load(),
 		DestinationDropped: c.destinationDropped.Load(), SubmittedToPlugin: c.submitted.Load(),
 		PluginErrors: c.pluginErrors.Load(), UnknownOutcomes: c.unknown.Load(),
 		Canceled: c.canceled.Load(), DiagnosticDropped: c.diagnosticDropped.Load(),
@@ -42,6 +46,7 @@ func (c *counterSet) value() Counters {
 }
 
 type item struct {
+	localJSON  json.RawMessage
 	event      event.Event
 	occurrence uint64
 	config     *appliedCustomer
@@ -54,6 +59,7 @@ type submission struct {
 	weight               int64
 }
 type appliedCustomer struct {
+	localRetired bool // guarded by localMatches.mu
 	cutover      uint64
 	prepared     *preparedCustomer
 	destinations map[string]*destination
@@ -98,6 +104,7 @@ type Router struct {
 
 	stopping atomic.Bool
 	plugin.Base
+	feed           *market.Feed
 	cloud          *cloudWorker
 	options        Options
 	mu             sync.Mutex
@@ -128,7 +135,15 @@ func New(options Options) (*Router, error) {
 		return nil, err
 	}
 	options.AllowedHosts = append([]string(nil), options.AllowedHosts...)
-	return &Router{options: options, reload: make(chan struct{}, 1)}, nil
+	r := &Router{options: options, reload: make(chan struct{}, 1)}
+	if options.ShaiOrigin != "" {
+		feed, err := market.NewFeed(options.ShaiOrigin)
+		if err != nil {
+			return nil, err
+		}
+		r.feed = feed
+	}
+	return r, nil
 }
 
 // Role identifies the router as a pipeline output.
@@ -169,6 +184,11 @@ func (r *Router) StartContext(ctx context.Context) error {
 		r.mu.Lock()
 		r.ready = true
 		r.mu.Unlock()
+		if r.feed != nil {
+			r.Go(func() {
+				r.feed.Run(ctx, func() { r.diagnostic(slog.LevelWarn, "Shai WebSocket unavailable, continuing HTTP polling") }, r.dispatch)
+			})
+		}
 		input := r.Input()
 		r.Go(func() {
 			for e := range input {
@@ -286,6 +306,10 @@ func (r *Router) dispatch(e event.Event) {
 	started := time.Now()
 	encoded, err := json.Marshal(e)
 	weight := int64(len(encoded))*8 + 256
+	var localJSON json.RawMessage
+	if r.cloud != nil && r.cloud.local != nil && err == nil {
+		localJSON = localPayload(e, encoded)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if len(r.lanes) == 0 {
@@ -306,7 +330,7 @@ func (r *Router) dispatch(e event.Event) {
 		config := lane.active
 		config.refs.Add(1)
 		select {
-		case lane.input <- item{e, sequence, config, weight}:
+		case lane.input <- item{event: e, occurrence: sequence, config: config, weight: weight, localJSON: localJSON}:
 		default:
 			lane.retained.Add(-weight)
 			config.release()
@@ -322,7 +346,7 @@ func (r *Router) dispatch(e event.Event) {
 	switch e.Type {
 	case event.TypeBlock, event.TypeTransaction, event.TypeRollback,
 		event.TypeGovernance, event.TypeDRepRegistration,
-		event.TypeDRepUpdate, event.TypeDRepRetirement:
+		event.TypeDRepUpdate, event.TypeDRepRetirement, event.TypePriceThreshold, event.TypePriceSpread:
 		// Diagnostics retain only bounded metadata, never an arbitrary input string.
 		eventType = strings.Clone(e.Type)
 	}
@@ -358,9 +382,13 @@ func (c *customerLane) process(i item) {
 		r.record("input_canceled", c.id, "", i.occurrence, i.config.prepared.config.Revision, nil)
 		return
 	}
-	routes := map[*destination][]string{}
+	type route struct {
+		ids     []string
+		matches []event.MarketThreshold
+	}
+	routes := map[*destination]route{}
 	for _, rule := range i.config.prepared.rules {
-		if !rule.matcher.Match(i.event) {
+		if !rule.match(i.event) {
 			continue
 		}
 		c.counters.matched.Add(1)
@@ -369,18 +397,72 @@ func (c *customerLane) process(i item) {
 			slog.String("component", "managed.router"), slog.String("action", "filter_matched"),
 			slog.String("customer_id", c.id), slog.String("rule_id", rule.ID), slog.String("event_type", rule.EventType),
 			slog.Uint64("revision", i.config.prepared.config.Revision), slog.Uint64("occurrence_id", i.occurrence))
+		var threshold event.MarketThreshold
+		if rule.Market != nil {
+			threshold = event.MarketThreshold{RuleID: rule.ID, Direction: rule.Market.Direction, Threshold: rule.Market.Threshold}
+		}
+		if len(i.localJSON) > 0 {
+			local := i
+			if rule.Market != nil {
+				// Each Local record is scoped to one filter, even when several thresholds crossed.
+				evt := marketEvent(i.event, []event.MarketThreshold{threshold})
+				raw, err := json.Marshal(evt)
+				if err != nil {
+					continue
+				}
+				local.localJSON = localPayload(evt, raw)
+			}
+			if !r.cloud.local.capture(r, c.id, rule.ID, i.config.prepared.config.Revision, local) {
+				c.counters.localDropped.Add(1)
+				r.counters.localDropped.Add(1)
+				r.record("local_dropped", c.id, "", i.occurrence, i.config.prepared.config.Revision, []string{rule.ID})
+			}
+		}
 		for id, destination := range i.config.destinations {
+			if len(i.localJSON) > 0 && !r.cloud.local.explicitLog && id == "local-log" && destination.spec.config.Plugin == "log" {
+				continue
+			}
 			if rule.Destination == "all" || rule.Destination == id {
-				routes[destination] = append(routes[destination], rule.ID)
+				entry := routes[destination]
+				entry.ids = append(entry.ids, rule.ID)
+				if rule.Market != nil {
+					entry.matches = append(entry.matches, threshold)
+				}
+				routes[destination] = entry
 			}
 		}
 	}
-	for d, rules := range routes {
+	for d, entry := range routes {
+		rules := entry.ids
 		sort.Strings(rules)
 		// Exact capacity bounds the retained slice after its configuration is released.
 		retainedRules := make([]string, len(rules))
 		copy(retainedRules, rules)
 		s := submission{i.event, i.occurrence, i.config.prepared.config.Revision, retainedRules, i.weight + 80*int64(len(rules))}
+		if len(entry.matches) > 0 {
+			s.event = marketEvent(i.event, entry.matches)
+			s.weight += int64(cap(entry.matches)) * 256
+		}
+		// Only chat notification copies get names from the revision that matched this
+		// event. The shared event and Local JSON remain untouched.
+		format := d.spec.config.Options["format"]
+		if i.event.Type == event.TypeTransaction && d.spec.config.Plugin == "webhook" && (format == "slack" || format == "discord" || format == "telegram") {
+			names, addresses := matchedNames(i.config.prepared.rules, rules)
+			s.event = i.event.WithMatchedFilters(names, addresses)
+			if r.feed != nil && len(addresses) > 0 {
+				ctx, hasContext := i.event.Context.(event.TransactionContext)
+				tx, hasTx := i.event.Payload.(event.TransactionEvent)
+				if hasContext && hasTx {
+					tx.ADAUSD = r.feed.TransactionUSD(ctx, time.Now())
+					s.event.Payload = tx
+					s.weight += 512
+				}
+			}
+			s.weight += int64(len(names) + 64)
+			for _, addr := range addresses {
+				s.weight += int64(len(addr) + 16)
+			}
+		}
 		if !reserveQueue(&d.retained, s.weight, r.destinationCapacity()) {
 			d.drop(s, false)
 			continue
@@ -404,6 +486,41 @@ func (c *customerLane) process(i item) {
 			d.drop(s, false)
 		}
 	}
+}
+
+// A shared observation must never carry another customer's thresholds.
+func marketEvent(e event.Event, matches []event.MarketThreshold) event.Event {
+	if alert, ok := e.Payload.(event.MarketAlert); ok {
+		alert.Matches = matches
+		e.Payload = alert
+	}
+	return e
+}
+
+// Keep the notification bounded even when a customer matches many rules.
+func matchedNames(config []compiledRule, sortedIDs []string) (string, []string) {
+	var addresses []string
+	const limit = 5
+	names := make([]string, 0, min(limit, len(sortedIDs)))
+	for _, rule := range config {
+		if _, ok := slices.BinarySearch(sortedIDs, rule.ID); !ok {
+			continue
+		}
+		// A sixth matched rule can still identify the other side of a transfer.
+		addresses = append(addresses, rule.Criteria.Addresses...)
+		if len(names) == limit {
+			continue
+		}
+		name := rule.Name
+		if name == "" {
+			name = rule.ID
+		}
+		names = append(names, name)
+	}
+	if more := len(sortedIDs) - len(names); more > 0 {
+		names = append(names, fmt.Sprintf("+%d more", more))
+	}
+	return strings.Join(names, ", "), addresses
 }
 
 func (r *Router) record(action, customer, destination string, occurrence, revision uint64, rules []string) {

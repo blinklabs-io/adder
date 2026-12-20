@@ -63,11 +63,12 @@ func (opt CloudOptions) registration() (*cloudRegistration, error) {
 }
 
 type cloudLeaseResponse struct {
-	Network    string `json:"network,omitempty"`
-	ID         string `json:"id"`
-	Token      string `json:"token"`
-	Generation uint64 `json:"generation"`
-	LeaseMS    int64  `json:"lease_ms"`
+	LocalMatches bool   `json:"-"`
+	Network      string `json:"network,omitempty"`
+	ID           string `json:"id"`
+	Token        string `json:"token"`
+	Generation   uint64 `json:"generation"`
+	LeaseMS      int64  `json:"lease_ms"`
 }
 
 type cloudConfiguration struct {
@@ -89,6 +90,7 @@ func (s cloudStatusError) retryable() bool {
 }
 
 type cloudClient struct {
+	shai        bool
 	bundleLimit int64
 	origin      string
 	network     string
@@ -127,6 +129,12 @@ func (c cloudClient) request(ctx context.Context, method, path, token string, bo
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
+	if path == "register" && c.shai {
+		req.Header.Set("X-Adder-Shai", "1")
+	}
+	if strings.HasSuffix(path, "/configuration") {
+		req.Header.Set("X-Adder-Filter-Names", "1")
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -153,6 +161,9 @@ func (c cloudClient) request(ctx context.Context, method, path, token string, bo
 	if err != nil || int64(len(data)) > limit {
 		return errors.New("invalid worker response size")
 	}
+	if registration, ok := response.(*cloudLeaseResponse); ok && path == "register" {
+		registration.LocalMatches = res.Header.Get("X-Adder-Local-Matches") == "1"
+	}
 	if path == "register" || strings.HasSuffix(path, "/configuration") {
 		return decodeCloudAssignment(data, response, c.network)
 	}
@@ -178,6 +189,7 @@ func decodeCloudAssignment(data []byte, response any, expected string) error {
 // A bundle is immutable while the router validates and switches generations.
 // The worker never falls back to local files for missing credentials.
 type cloudWorker struct {
+	local   *localMatches
 	bundle  atomic.Pointer[cloudConfiguration]
 	ctx     context.Context
 	desired atomic.Uint64
@@ -313,7 +325,8 @@ func RunCloud(ctx context.Context, opt CloudOptions, options Options, start func
 	if options.ConfigDir != "" || options.CredentialsDir != "" || start == nil {
 		return errors.New("invalid cloud worker startup options")
 	}
-	if options.LogDir == "" {
+	explicitLog := options.LogDir != ""
+	if !explicitLog {
 		dir, err := os.MkdirTemp("", "adder-worker-logs-")
 		if err != nil {
 			return err
@@ -329,6 +342,7 @@ func RunCloud(ctx context.Context, opt CloudOptions, options Options, start func
 		return err
 	}
 	router.cloud = worker
+	client.shai = router.feed != nil
 	// Mirror the loader's eightfold reservation for decoded data plus one manifest.
 	client.bundleLimit = router.options.MaxRetainedSize/8 + router.options.MaxFileSize
 	// Registration and renewals must remain responsive even when the log sink blocks.
@@ -392,6 +406,15 @@ func RunCloud(ctx context.Context, opt CloudOptions, options Options, start func
 	}
 	observe(registration.Generation)
 	path := registration.ID + "/"
+	if registration.LocalMatches {
+		worker.local = &localMatches{explicitLog: explicitLog}
+		localDone := make(chan struct{})
+		go func() {
+			defer close(localDone)
+			worker.local.publish(ctx, router, client, path+"matches", registration.Token)
+		}()
+		defer func() { cancel(nil); <-localDone }()
+	}
 	heartbeatDone := make(chan struct{})
 	go func() {
 		defer close(heartbeatDone)
