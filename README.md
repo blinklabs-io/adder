@@ -722,12 +722,16 @@ A stake address is the broader of the two: a payment address matches only that
 exact address, while a stake address matches any address built on that stake
 credential — including other payment addresses of the same wallet — as well as
 stake certificates in the transaction. Both match transaction
-outputs. To also match spending from an address, configure ChainSync to
-resolve inputs with one of these providers.
+outputs. Spending from an address also matches when ChainSync resolves all
+inputs. If a lookup fails, the event still includes outputs but a spend-only
+filter can miss it.
 
-- Kupo accepts `KUPO_URL`, top-level `kupo_url`, or `kupo-url` (`WithKupoUrl` in Go).
-- For a Blockfrost-compatible API, set
-  `--input-chainsync-blockfrost-url` (`WithBlockfrostURL` in Go).
+Configure one provider per ChainSync input.
+
+- For Kupo, use `KUPO_URL`, top-level `kupo_url`, or `kupo-url` (`WithKupoUrl` in Go).
+- For a Blockfrost-compatible API, set `--input-chainsync-blockfrost-url`
+  (`WithBlockfrostURL` in Go). Clear any configured Kupo URL or override it
+  with `--input-chainsync-kupo-url=""`.
 
 #### Filtering on a stake pool (SPO)
 

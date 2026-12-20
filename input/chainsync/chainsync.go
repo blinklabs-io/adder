@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/SundaeSwap-finance/kugo"
+	ogmigo "github.com/SundaeSwap-finance/ogmigo/v6/ouroboros/chainsync"
 	"github.com/blinklabs-io/adder/event"
 	"github.com/blinklabs-io/adder/internal/logging"
 	"github.com/blinklabs-io/adder/internal/nodeconn"
@@ -937,7 +938,7 @@ func getKupoClient(c *ChainSync) (*kugo.Client, error) {
 	healthURL := kupoURL.JoinPath("health")
 
 	// Create context with timeout
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(c.Context(), 3*time.Second)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(
@@ -970,7 +971,8 @@ func getKupoClient(c *ChainSync) (*kugo.Client, error) {
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
+	// A syncing Kupo (202) can still serve previously indexed outputs.
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
 		return nil, fmt.Errorf(
 			"health check failed with status code: %d",
 			resp.StatusCode,
@@ -989,80 +991,40 @@ func resolveTransactionInputs(
 	if c.blockfrostURL != "" {
 		return resolveBlockfrost(c.Context(), c.blockfrostURL, transaction.Inputs())
 	}
-	var resolvedInputs []ledger.TransactionOutput
-
-	// Use Kupo client to resolve inputs if available
-	if c.kupoUrl != "" {
-		k, err := getKupoClient(c)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get Kupo client: %w", err)
-		}
-
-		for _, input := range transaction.Inputs() {
-			// Extract transaction ID and index from the input
-			txId := input.Id().String()
-			txIndex := int(input.Index())
-
-			// Add timeout for matches query
-			ctx, cancel := context.WithTimeout(
-				context.Background(),
-				defaultKupoTimeout,
-			)
-			defer cancel()
-
-			// Create a simple transaction identifier
-			txID := fmt.Sprintf("%d@%s", txIndex, txId)
-			matches, err := k.Matches(ctx, kugo.Transaction(txID))
-			if err != nil {
-				if errors.Is(err, context.DeadlineExceeded) {
-					return nil, fmt.Errorf(
-						"kupo matches query timed out after %v",
-						defaultKupoTimeout,
-					)
-				}
-				return nil, fmt.Errorf(
-					"error fetching matches for input TxId: %s, Index: %d. Error: %w",
-					txId,
-					txIndex,
-					err,
-				)
-			}
-
-			logger := logging.GetLoggerForComponent("input.chainsync")
-			if len(matches) == 0 {
-				logger.Warn(
-					"no matches found for input, could be due to Kupo not in sync.",
-					"txId",
-					txId,
-					"txIndex",
-					txIndex,
-				)
-			} else {
-				logger.Debug(
-					"found matches for input",
-					"count",
-					len(matches),
-					"txId",
-					txId,
-					"txIndex",
-					txIndex,
-				)
-				for _, match := range matches {
-					logger.Debug(
-						"resolved match detail",
-						"match",
-						match,
-					)
-					transactionOutput, err := NewResolvedTransactionOutput(match)
-					if err != nil {
-						return nil, err
-					}
-					resolvedInputs = append(resolvedInputs, transactionOutput)
-				}
-			}
-		}
+	if c.kupoUrl == "" {
+		return nil, nil
 	}
-	return resolvedInputs, nil
+	inputs := transaction.Inputs()
+	if len(inputs) == 0 {
+		return nil, nil
+	}
+	k, err := getKupoClient(c)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get Kupo client: %w", err)
+	}
+	resolved := make([]ledger.TransactionOutput, 0, len(inputs))
+	for _, input := range inputs {
+		hash, index := input.Id().String(), int(input.Index())
+		// Transaction adds a wildcard index. TxOut encodes exactly index@hash.
+		ctx, cancel := context.WithTimeout(c.Context(), defaultKupoTimeout)
+		matches, err := k.Matches(ctx, kugo.TxOut(ogmigo.NewTxID(hash, index)))
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve Kupo output %d@%s: %w", index, hash, err)
+		}
+		if len(matches) != 1 || matches[0].TransactionID != hash || matches[0].OutputIndex != index {
+			return nil, fmt.Errorf("expected one matching Kupo output for %d@%s", index, hash)
+		}
+		if amount, ok := matches[0].Value["ada"]["lovelace"]; !ok || !amount.BigInt().IsUint64() {
+			return nil, errors.New("invalid Kupo output amount")
+		}
+		output, err := NewResolvedTransactionOutput(matches[0])
+		if err != nil {
+			return nil, err
+		}
+		resolved = append(resolved, output)
+	}
+	return resolved, nil
 }
 
 var _ plugin.ManagedPlugin = (*ChainSync)(nil)
