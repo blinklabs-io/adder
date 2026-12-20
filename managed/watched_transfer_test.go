@@ -78,7 +78,7 @@ func testTransfer(t *testing.T, overflow bool) {
 	c := localCustomer("alice")
 	c.Filters = []Rule{
 		{ID: "sender", Name: "First", EventType: event.TypeTransaction, Criteria: cardano.Criteria{Addresses: []string{a.String()}}, Destination: "all"},
-		{ID: "recipient", Name: "Second", EventType: event.TypeTransaction, Criteria: cardano.Criteria{Addresses: []string{z.String()}}, Destination: "all"},
+		{ID: "recipient", Name: "Second", EventType: event.TypeTransaction, Criteria: cardano.Criteria{Addresses: []string{strings.ToUpper(z.String())}}, Destination: "all"},
 	}
 	if overflow {
 		// The recipient is covered by the sixth match, beyond the five displayed names.

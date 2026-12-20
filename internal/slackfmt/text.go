@@ -32,7 +32,7 @@ func Text(evt event.Event) (string, error) {
 		if !ok || !ctxOK {
 			return "", errors.New("invalid transaction event for Slack output")
 		}
-		if labels, addresses := evt.MatchedFilters(); labels != "" {
+		if labels, addresses := evt.MatchedFilters(); labels != "" && (ctx.NetworkMagic == 1 || ctx.NetworkMagic == 2 || ctx.NetworkMagic == 764824073) {
 			return transactionText(ctx, payload, labels, addresses)
 		}
 		return fmt.Sprintf("Cardano transaction %s (block %d, slot %d)\nFee: %d lovelace",

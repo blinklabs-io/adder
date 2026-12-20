@@ -26,6 +26,7 @@ import (
 	"github.com/blinklabs-io/adder/filter/cardano"
 	"github.com/blinklabs-io/adder/internal/restrictedfile"
 	"github.com/blinklabs-io/adder/market"
+	"github.com/blinklabs-io/gouroboros/ledger"
 )
 
 // Options sets operator policy independently of customer configuration.
@@ -402,6 +403,14 @@ func (r *Router) loadCustomer(ref CustomerRef, budget *preparationBudget) (*prep
 			if !supports(spec.config.Plugin, rule.EventType) {
 				return nil, errors.New("plugin does not support selected event type")
 			}
+		}
+		// Notification direction uses the same canonical addresses as the matcher.
+		for i, raw := range rule.Criteria.Addresses {
+			address, err := ledger.NewAddress(raw)
+			if err != nil {
+				return nil, fmt.Errorf("rule %s: invalid address", rule.ID)
+			}
+			rule.Criteria.Addresses[i] = address.String()
 		}
 		p.rules = append(p.rules, compiledRule{rule, matcher})
 	}

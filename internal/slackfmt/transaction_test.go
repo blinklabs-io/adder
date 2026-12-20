@@ -36,3 +36,13 @@ func TestManagedTransactionText(t *testing.T) {
 	_, err = transactionText(event.TransactionContext{NetworkMagic: 999, TransactionHash: hash}, event.TransactionEvent{}, "filter", nil)
 	require.Error(t, err)
 }
+
+func TestCustomNetworkFallsBackToGenericText(t *testing.T) {
+	ctx := event.TransactionContext{TransactionHash: strings.Repeat("a", 64), NetworkMagic: 999}
+	e := event.Event{Type: event.TypeTransaction, Context: ctx, Payload: event.TransactionEvent{Fee: 200000}}
+	text, err := Text(e.WithMatchedFilters("wallet", nil))
+	require.NoError(t, err)
+	require.Contains(t, text, ctx.TransactionHash)
+	require.Contains(t, text, "200000 lovelace")
+	require.NotContains(t, text, "cardanoscan.io")
+}
