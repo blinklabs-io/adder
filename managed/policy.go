@@ -19,6 +19,7 @@ import (
 
 	"github.com/blinklabs-io/adder/event"
 	"github.com/blinklabs-io/adder/market"
+	"github.com/blinklabs-io/adder/output/webhook"
 	"github.com/blinklabs-io/adder/plugin"
 )
 
@@ -152,7 +153,7 @@ func (r *Router) validateDestination(customer string, d Destination, values map[
 		if d.LimitGroup != quotaAuthority(u) || d.IntervalMS < 1 || d.IntervalMS > 60000 {
 			return errors.New("limit_group must equal canonical target authority and interval_ms must be 1..60000")
 		}
-		if format, ok := values["format"]; ok && format != "adder" && format != "discord" && format != "slack" {
+		if format, ok := values["format"]; ok && format != "adder" && format != "discord" && format != "slack" && format != "telegram" {
 			return errors.New("invalid webhook format")
 		}
 		if values["format"] == "slack" && d.IntervalMS < 1000 {
@@ -321,6 +322,7 @@ func (g *limitGroup) pause(header string) {
 }
 
 type limitedTransport struct {
+	telegram    bool
 	base        *http.Transport
 	group       *limitGroup
 	router      *Router
@@ -396,7 +398,11 @@ func (t *limitedTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		response.Body = &cancelBody{ReadCloser: response.Body, cancel: cancel}
 	}
 	if response != nil && response.StatusCode == http.StatusTooManyRequests {
-		t.group.pause(response.Header.Get("Retry-After"))
+		delay := response.Header.Get("Retry-After")
+		if t.telegram && delay == "" {
+			delay = webhook.TelegramRetryAfter(response.Body)
+		}
+		t.group.pause(delay)
 		// This shared limiter owns the provider pause. The plugin still applies
 		// its bounded retry backoff, but must not wait for this quota twice.
 		response.Header.Del("Retry-After")

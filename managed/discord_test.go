@@ -104,7 +104,7 @@ func TestManagedChainMessages(t *testing.T) {
 		{"rollback", event.Event{Type: event.TypeRollback, Payload: event.RollbackEvent{BlockHash: hash, SlotNumber: 5161}}, "Cardano Rollback", "Slot Number", "5161", "rollback to slot 5161"},
 		{"origin", event.Event{Type: event.TypeRollback, Payload: event.RollbackEvent{}}, "Cardano Rollback", "Slot Number", "0", "rollback to slot 0"},
 	} {
-		for _, format := range []string{"discord", "slack", "adder"} {
+		for _, format := range []string{"discord", "slack", "telegram", "adder"} {
 			t.Run(tc.name+"/"+format, func(t *testing.T) {
 				b := newAcceptanceBundle(t)
 				got := make(chan []byte, 2)
@@ -115,12 +115,28 @@ func TestManagedChainMessages(t *testing.T) {
 						w.WriteHeader(400)
 						return
 					}
+					if format == "telegram" {
+						var message struct {
+							Chat string `json:"chat_id"`
+						}
+						if json.Unmarshal(raw, &message) != nil || message.Chat != "-321" || r.URL.Path != "/botfixture/sendMessage" || r.URL.RawQuery != "" {
+							t.Error("wrong Telegram request")
+						}
+					}
 					got <- raw
+					if format == "telegram" {
+						_, _ = w.Write([]byte(`{"ok":true}`))
+						return
+					}
 					_, _ = w.Write([]byte("ok"))
 				}))
 				defer sink.Close()
 				c := localCustomer("alice")
-				d := b.webhook(t, c.ID, "channel", sink.URL, 1)
+				target := sink.URL
+				if format == "telegram" {
+					target += "/botfixture/sendMessage?chat_id=-321"
+				}
+				d := b.webhook(t, c.ID, "channel", target, 1)
 				d.Options["format"] = format
 				d.IntervalMS = 2000
 				c.Filters = []Rule{{ID: "test", EventType: tc.evt.Type, Destination: "all"}}
@@ -142,7 +158,7 @@ func TestManagedChainMessages(t *testing.T) {
 							fields[f.Name] = f.Value
 						}
 						require.Equal(t, tc.value, fields[tc.field])
-					case "slack":
+					case "slack", "telegram":
 						var msg struct{ Text string }
 						require.NoError(t, json.Unmarshal(raw, &msg))
 						require.Contains(t, msg.Text, tc.slack)

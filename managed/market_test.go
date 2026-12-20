@@ -143,7 +143,7 @@ func TestSharedMarketFeed(t *testing.T) {
 		path string
 		body []byte
 	}
-	posts := make(chan receipt, 8)
+	posts := make(chan receipt, 9)
 	recipient, err := common.NewAddressFromParts(6, 1, make([]byte, 28), nil)
 	require.NoError(t, err)
 	var customers []Customer
@@ -151,7 +151,7 @@ func TestSharedMarketFeed(t *testing.T) {
 		c := localCustomer(id)
 		c.Filters = []Rule{{ID: id, EventType: event.TypePriceThreshold, Market: &market.Rule{Pair: "ADA/USD", Threshold: "0.45", Direction: "above"}, Destination: "all"}}
 		c.Destinations = nil
-		formats := []string{"adder", "slack", "discord"}
+		formats := []string{"adder", "slack", "discord", "telegram"}
 		if id == "bob" {
 			formats = formats[:1]
 		} else if id == "carol" {
@@ -170,9 +170,13 @@ func TestSharedMarketFeed(t *testing.T) {
 					return
 				}
 				select {
-				case posts <- receipt{req.URL.Path, raw}:
+				case posts <- receipt{"/" + id + "/" + format, raw}:
 				default:
 					t.Error("excess deliveries")
+				}
+				if format == "telegram" {
+					_, _ = io.WriteString(w, `{"ok":true}`)
+					return
 				}
 				if format == "discord" {
 					w.Header().Set("Content-Type", "application/json")
@@ -182,7 +186,11 @@ func TestSharedMarketFeed(t *testing.T) {
 				_, _ = io.WriteString(w, "ok")
 			}))
 			t.Cleanup(server.Close)
-			d := b.webhook(t, id, format, server.URL+"/"+id+"/"+format, 1)
+			target := server.URL + "/" + id + "/" + format
+			if format == "telegram" {
+				target = server.URL + "/botfixture/sendMessage?chat_id=-321"
+			}
+			d := b.webhook(t, id, format, target, 1)
 			d.Options["format"] = format
 			d.IntervalMS = 2000
 			c.Destinations = append(c.Destinations, d)
@@ -192,8 +200,8 @@ func TestSharedMarketFeed(t *testing.T) {
 	b.publish(t, 1, customers...)
 	router := b.start(t, nil)
 	seen := map[string]bool{}
-	timeout := time.After(6 * time.Second)
-	for len(seen) < 7 {
+	timeout := time.After(10 * time.Second)
+	for len(seen) < 9 {
 		select {
 		case <-timeout:
 			t.Fatalf("missing market deliveries, received %v", seen)
@@ -212,7 +220,7 @@ func TestSharedMarketFeed(t *testing.T) {
 				require.Equal(t, "236.922095", body.Payload.NetADA)
 				require.Len(t, body.Payload.Matches, 1)
 				require.Equal(t, "spread", body.Payload.Matches[0].RuleID)
-			case "/carol/slack", "/carol/discord":
+			case "/carol/slack", "/carol/discord", "/carol/telegram":
 				for _, detail := range []string{"NIGHT/ADA", "above 0.5%", "23.692209%", "Minswap V2 → SundaeSwap V3", "236.922095 ADA net after modeled fees"} {
 					require.Contains(t, string(post.body), detail)
 				}
@@ -227,7 +235,7 @@ func TestSharedMarketFeed(t *testing.T) {
 				require.Equal(t, "0.46", body.Payload.Value)
 				require.Len(t, body.Payload.Matches, 1)
 				require.Equal(t, post.path, "/"+body.Payload.Matches[0].RuleID+"/adder")
-			case "/alice/slack", "/alice/discord":
+			case "/alice/slack", "/alice/discord", "/alice/telegram":
 				require.Contains(t, string(post.body), "above 0.45 USD per ADA")
 				require.Contains(t, string(post.body), "0.46 USD per ADA")
 			default:
@@ -257,7 +265,7 @@ func TestSharedMarketFeed(t *testing.T) {
 	}
 	before := prices.Load()
 	router.dispatch(event.New(event.TypeTransaction, time.Now(), match, tx))
-	for range 3 {
+	for range 4 {
 		select {
 		case post := <-posts:
 			require.True(t, seen[post.path])
@@ -265,7 +273,7 @@ func TestSharedMarketFeed(t *testing.T) {
 			switch post.path {
 			case "/alice/adder":
 				require.NotContains(t, string(post.body), "USD")
-			case "/alice/slack", "/alice/discord":
+			case "/alice/slack", "/alice/discord", "/alice/telegram":
 				require.Contains(t, string(post.body), "Received 200 ADA ≈ $92.00 USD (Shai")
 				require.Contains(t, string(post.body), "0.2 ADA")
 			default:

@@ -70,8 +70,16 @@ func init() {
 func newFromOptions(values plugin.Options) (plugin.ManagedPlugin, error) {
 	if values.String("format") != "adder" &&
 		values.String("format") != "discord" &&
-		values.String("format") != "slack" {
-		return nil, errors.New("format must be adder, discord or slack")
+		values.String("format") != "slack" && values.String("format") != "telegram" {
+		return nil, errors.New("format must be adder, discord, slack or telegram")
+	}
+	if values.String("format") == "telegram" {
+		if _, _, err := telegramTarget(values.String("url")); err != nil {
+			return nil, err
+		}
+		if values.Bool("tls-skip-verify") {
+			return nil, errors.New("cannot disable TLS verification for Telegram")
+		}
 	}
 	if err := plugin.ValidateHTTPURL(values.String("url")); err != nil {
 		return nil, fmt.Errorf("url: %w", err)

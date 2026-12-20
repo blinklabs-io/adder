@@ -437,10 +437,10 @@ func (c *customerLane) process(i item) {
 			s.event = marketEvent(i.event, entry.matches)
 			s.weight += int64(cap(entry.matches)) * 256
 		}
-		// Only Slack and Discord copies get names from the revision that matched this
+		// Only chat notification copies get names from the revision that matched this
 		// event. The shared event and Local JSON remain untouched.
 		format := d.spec.config.Options["format"]
-		if i.event.Type == event.TypeTransaction && d.spec.config.Plugin == "webhook" && (format == "slack" || format == "discord") {
+		if i.event.Type == event.TypeTransaction && d.spec.config.Plugin == "webhook" && (format == "slack" || format == "discord" || format == "telegram") {
 			names, addresses := matchedNames(i.config.prepared.rules, rules)
 			s.event = i.event.WithMatchedFilters(names, addresses)
 			if r.feed != nil && len(addresses) > 0 {

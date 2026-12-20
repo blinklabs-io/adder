@@ -272,7 +272,7 @@ func formatWebhook(e *event.Event, format string) ([]byte, error) {
 	var data []byte
 	var err error
 	switch format {
-	case "slack":
+	case "slack", "telegram":
 		if e.Type == event.TypePriceThreshold || e.Type == event.TypePriceSpread {
 			alert, ok := e.Payload.(event.MarketAlert)
 			if !ok {
@@ -286,7 +286,11 @@ func formatWebhook(e *event.Event, format string) ([]byte, error) {
 			}
 			return json.Marshal(map[string]string{"text": text.String()})
 		}
-		text, err := slackfmt.Text(*e)
+		render := slackfmt.Text
+		if format == "telegram" {
+			render = telegramText
+		}
+		text, err := render(*e)
 		if err != nil {
 			return nil, err
 		}
@@ -577,6 +581,18 @@ func (w *WebhookOutput) sendWebhookData(ctx context.Context, eventType string, d
 		parsedURL.Host == "" {
 		return deliveryAttempt{err: errors.New("invalid webhook URL")}
 	}
+	target := w.url
+	if w.format == "telegram" {
+		var chat string
+		target, chat, err = telegramTarget(target)
+		if err != nil {
+			return deliveryAttempt{err: err}
+		}
+		data, err = telegramBody(data, chat)
+		if err != nil {
+			return deliveryAttempt{err: err}
+		}
+	}
 	// Setup request
 	if w.httpClient == nil {
 		var cancel context.CancelFunc
@@ -586,7 +602,7 @@ func (w *WebhookOutput) sendWebhookData(ctx context.Context, eventType string, d
 	req, err := http.NewRequestWithContext(
 		ctx,
 		http.MethodPost,
-		w.url,
+		target,
 		bytes.NewReader(data),
 	)
 	if err != nil {
@@ -636,6 +652,9 @@ func (w *WebhookOutput) sendWebhookData(ctx context.Context, eventType string, d
 		}
 	}
 	defer customTransport.CloseIdleConnections()
+	if w.format == "telegram" {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 	if w.httpClient != nil {
 		client = w.httpClient
 	}
@@ -654,10 +673,11 @@ func (w *WebhookOutput) sendWebhookData(ctx context.Context, eventType string, d
 		}
 	}()
 	if err != nil {
-		return deliveryAttempt{
-			err:       err,
-			retryable: !permanentTransportError(err) && !errors.Is(err, errRedirectDropsBody),
+		retry := !permanentTransportError(err) && !errors.Is(err, errRedirectDropsBody)
+		if w.format == "telegram" {
+			err = errors.New("failed to send Telegram request")
 		}
+		return deliveryAttempt{err: err, retryable: retry}
 	}
 	if resp == nil {
 		return deliveryAttempt{
@@ -670,8 +690,23 @@ func (w *WebhookOutput) sendWebhookData(ctx context.Context, eventType string, d
 	}
 	defer resp.Body.Close()
 
-	// Response content is diagnostic only; cap work and avoid retaining it.
-	responseSize, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	// Telegram confirms delivery in the Bot API envelope. Never include the
+	// provider's response or token-bearing path in an error.
+	body := &io.LimitedReader{R: resp.Body, N: 1 << 20}
+	retryAfter := resp.Header.Get("Retry-After")
+	if w.format == "telegram" && w.httpClient == nil && resp.StatusCode == http.StatusTooManyRequests && retryAfter == "" {
+		retryAfter = TelegramRetryAfter(body)
+	}
+	if w.format == "telegram" && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		var result struct {
+			OK bool `json:"ok"`
+		}
+		if err := json.NewDecoder(body).Decode(&result); err != nil || !result.OK {
+			return deliveryAttempt{err: errors.New("missing Telegram sendMessage confirmation")}
+		}
+	}
+	_, _ = io.Copy(io.Discard, body)
+	responseSize := (1 << 20) - body.N
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		status := resp.StatusCode
@@ -680,7 +715,7 @@ func (w *WebhookOutput) sendWebhookData(ctx context.Context, eventType string, d
 			retryable: status == http.StatusRequestTimeout ||
 				status == http.StatusTooManyRequests ||
 				status >= 500,
-			retryAfter: resp.Header.Get("Retry-After"),
+			retryAfter: retryAfter,
 		}
 	}
 

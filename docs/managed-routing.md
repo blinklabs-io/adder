@@ -93,16 +93,24 @@ The registry currently contains 22 output names: the `aws` package registers bot
 | Output | Managed disposition |
 | --- | --- |
 | `log` | Enabled for trusted local JSON append files whose basename starts with the owning customer ID followed by a dot (for example, `u1.events.jsonl`). The actual file open is confined and verifies regular-file identity. No arbitrary output paths or stdout payload destinations. |
-| `webhook` | Enabled for one target, `adder`, `discord` or `slack` format, instance-owned credentials, confined transport, authority quota and bounded retries. Slack requires at least 1000 ms between requests and uses the Slack output’s Cardano event text. Redirects, environment proxies, private/reserved destinations and DNS changes into denied addresses are rejected. `state-path`, TLS verification bypass and undeclared options are rejected. |
+| `webhook` | Enabled for one target, `adder`, `discord`, `slack` or `telegram` format, instance-owned credentials, confined transport, authority quota and bounded retries. Slack requires at least 1000 ms between requests and uses the Slack output’s Cardano event text. Redirects, environment proxies, private/reserved destinations and DNS changes into denied addresses are rejected. `state-path`, TLS verification bypass and undeclared options are rejected. |
 | `slack`, `telegram`, `discord`, `matrix`, `signal`, `push` | Rejected: bot/server lifecycle, multi-target sending or provider-account quota needs a dedicated adapter. |
 | `sns`, `sqs`, `pubsub`, `s3`, `kafka`, `nats`, `mqtt`, `rabbitmq`, `redis`, `postgres`, `clickhouse`, `elasticsearch` | Rejected: SDK/broker buffers, retries, endpoint discovery, credentials and quota boundaries need a dedicated adapter. |
 | `notify`, `notify-json` | Rejected: desktop and file side effects are not customer-isolated. |
 
 Future output adapters must establish lifecycle, allowed events, fanout, retained buffers, rate limits, credentials, target restrictions and observable outcomes. The registry alone is not a hot-reload capability claim.
 
-## Slack and Discord transaction alerts
+## Telegram delivery
 
-Allow the selected host (`hooks.slack.com` or `discord.com`) on the API and every
+Use the `webhook` plugin with `format: telegram`. Allow `api.telegram.org` and
+store the [sendMessage](https://core.telegram.org/bots/api#sendmessage)
+URL ending in `/bot<TOKEN>/sendMessage?chat_id=<CHAT_ID>` as a credential.
+Adder posts plain text to one chat, spaces managed requests at least three
+seconds apart per host and honors Telegram's `retry_after`. No bot polling runs.
+
+## Transaction alerts
+
+Allow each selected host on the API and every
 assigned worker. Customers save their own incoming webhook. Alerts use the
 matching filter names, falling back to rule IDs. Each destination gets one
 notification per matching event. Local keeps the latest match per filter.

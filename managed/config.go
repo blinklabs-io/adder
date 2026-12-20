@@ -370,6 +370,10 @@ func (r *Router) loadCustomer(ref CustomerRef, budget *preparationBudget) (*prep
 		if err := r.validateDestination(c.ID, d, values); err != nil {
 			return nil, fmt.Errorf("destination %s: %w", d.ID, err)
 		}
+		// A group chat allows at most twenty messages a minute.
+		if d.Plugin == "webhook" && d.Options["format"] == "telegram" {
+			d.IntervalMS = max(d.IntervalMS, 3000)
+		}
 		b, err := json.Marshal(struct {
 			Config Destination    `json:"config"`
 			Values map[string]any `json:"values"`
