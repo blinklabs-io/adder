@@ -988,11 +988,16 @@ func resolveTransactionInputs(
 	transaction ledger.Transaction,
 	c *ChainSync,
 ) ([]ledger.TransactionOutput, error) {
+	if c.blockfrostURL == "" && c.kupoUrl == "" {
+		return nil, nil
+	}
+	// Phase-2 failures spend collateral. ResolvedInputs must correspond to
+	// the ordinary body inputs, none of which were spent in this case.
+	if !transaction.IsValid() {
+		return nil, nil
+	}
 	if c.blockfrostURL != "" {
 		return resolveBlockfrost(c.Context(), c.blockfrostURL, transaction.Inputs())
-	}
-	if c.kupoUrl == "" {
-		return nil, nil
 	}
 	inputs := transaction.Inputs()
 	if len(inputs) == 0 {

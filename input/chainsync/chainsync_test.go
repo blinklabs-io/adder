@@ -27,6 +27,8 @@ import (
 	"github.com/blinklabs-io/adder/plugin"
 	"github.com/blinklabs-io/adder/plugintest"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	"github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	ouroboros_mock "github.com/blinklabs-io/ouroboros-mock"
@@ -632,4 +634,28 @@ func TestClosedConnectionWithoutReconnectFailsRun(t *testing.T) {
 	}
 	require.ErrorContains(t, c.Failure(), "connection closed")
 	require.False(t, c.Running())
+}
+
+func TestSkipUnspentBodyInputsOnPhaseTwoFailure(t *testing.T) {
+	input, err := shelley.NewShelleyTransactionInput(strings.Repeat("b", 64), 0)
+	require.NoError(t, err)
+	tx := &conway.ConwayTransaction{TxIsValid: false}
+	tx.Body.TxInputs = conway.NewConwayTransactionInputSet([]shelley.ShelleyTransactionInput{input})
+	require.Len(t, tx.Inputs(), 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("unexpected lookup for an invalid transaction")
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	for name, option := range map[string]ChainSyncOptionFunc{
+		"Blockfrost": WithBlockfrostURL(srv.URL + "/api/v0"),
+		"Kupo":       WithKupoUrl(srv.URL),
+	} {
+		t.Run(name, func(t *testing.T) {
+			resolved, err := resolveTransactionInputs(tx, New(option))
+			require.NoError(t, err)
+			require.Empty(t, resolved)
+		})
+	}
 }
