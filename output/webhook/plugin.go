@@ -77,8 +77,8 @@ func newFromOptions(values plugin.Options) (plugin.ManagedPlugin, error) {
 		if _, _, err := telegramTarget(values.String("url")); err != nil {
 			return nil, err
 		}
-		if values.Bool("tls-skip-verify") {
-			return nil, errors.New("cannot disable TLS verification for Telegram")
+		if err := validateTelegramOptions(values.Bool("tls-skip-verify"), values.String("username"), values.String("password")); err != nil {
+			return nil, err
 		}
 	}
 	if err := plugin.ValidateHTTPURL(values.String("url")); err != nil {

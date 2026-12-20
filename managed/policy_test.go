@@ -285,5 +285,6 @@ func TestTelegramRetryAfterPausesSharedGroup(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, res.Body.Close())
 	require.Equal(t, http.StatusTooManyRequests, res.StatusCode)
+	require.Equal(t, http.NoBody, res.Body)
 	require.True(t, group.next.After(before.Add(29*time.Second)), "ignored Telegram retry_after")
 }

@@ -72,7 +72,51 @@ func TestTelegramStandaloneRetryAfter(t *testing.T) {
 	}))
 	defer sink.Close()
 	output := New(WithFormat("telegram"), WithUrl(sink.URL+"/botfixture/sendMessage?chat_id=42", false))
+	for _, client := range []*http.Client{nil, sink.Client()} {
+		output.SetHTTPClient(client)
+		result := output.sendWebhook(t.Context(), &event.Event{Type: event.TypeRollback, Payload: event.RollbackEvent{SlotNumber: 12}})
+		require.Error(t, result.err)
+		require.Equal(t, "120", result.retryAfter)
+	}
+}
+
+func TestTelegramRejectsUnsafeOptions(t *testing.T) {
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("unsafe Telegram request reached server")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer sink.Close()
+	endpoint := sink.URL + "/botfixture/sendMessage?chat_id=42"
+	for _, output := range []*WebhookOutput{
+		New(WithFormat("telegram"), WithUrl(endpoint, true)),
+		New(WithFormat("telegram"), WithUrl(endpoint, false), WithBasicAuth("alice", "secret")),
+	} {
+		require.Error(t, output.StartContext(t.Context()))
+		err := output.SendWebhook(&event.Event{Type: event.TypeRollback, Payload: event.RollbackEvent{SlotNumber: 12}})
+		require.Error(t, err)
+	}
+}
+
+func TestMarketNotificationThresholdUnits(t *testing.T) {
+	_, fields := marketNotification(event.MarketAlert{Unit: "percent", Matches: []event.MarketThreshold{
+		{Direction: "above", Threshold: "0.5"}, {Direction: "above", Threshold: "1"},
+	}})
+	require.Equal(t, "above 0.5%, above 1%", fields[1].Value)
+}
+
+func TestTelegramInjectedClientKeepsRedirectLocal(t *testing.T) {
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/botfixture/sendMessage" {
+			t.Error("followed Telegram redirect")
+			return
+		}
+		http.Redirect(w, r, "/elsewhere", http.StatusTemporaryRedirect)
+	}))
+	defer sink.Close()
+	output := New(WithFormat("telegram"), WithUrl(sink.URL+"/botfixture/sendMessage?chat_id=42", false))
+	client := sink.Client()
+	output.SetHTTPClient(client)
 	result := output.sendWebhook(t.Context(), &event.Event{Type: event.TypeRollback, Payload: event.RollbackEvent{SlotNumber: 12}})
 	require.Error(t, result.err)
-	require.Equal(t, "120", result.retryAfter)
+	require.Nil(t, client.CheckRedirect)
 }

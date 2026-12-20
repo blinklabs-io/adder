@@ -19,6 +19,16 @@ import (
 	"github.com/blinklabs-io/adder/internal/txfmt"
 )
 
+func validateTelegramOptions(skipVerify bool, username, password string) error {
+	if skipVerify {
+		return errors.New("cannot disable TLS verification for Telegram")
+	}
+	if username != "" || password != "" {
+		return errors.New("basic authentication is unavailable for Telegram")
+	}
+	return nil
+}
+
 // The bot token and chat ID come from the same credential. Keep Telegram
 // options such as parse_mode and paid broadcasts out of customer input.
 func telegramTarget(raw string) (string, string, error) {

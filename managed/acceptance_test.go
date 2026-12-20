@@ -777,6 +777,7 @@ func TestManagedSlackWebhookTransaction(t *testing.T) {
 		require.Contains(t, msg.Text, "*Block*  912")
 		require.Contains(t, msg.Text, "0.2 tADA")
 		require.Contains(t, msg.Text, "https://preview.cardanoscan.io/transaction/"+hash+"|View in Explorer")
+		b.diagnostics.await(t, func(records []routeRecord) bool { return countAction(records, "submitted_to_plugin", c.ID) == 1 })
 		require.Equal(t, uint64(1), r.Status().Counters.SubmittedToPlugin)
 	case <-time.After(5 * time.Second):
 		t.Fatal("no Slack notification")

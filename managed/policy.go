@@ -399,8 +399,14 @@ func (t *limitedTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	}
 	if response != nil && response.StatusCode == http.StatusTooManyRequests {
 		delay := response.Header.Get("Retry-After")
-		if t.telegram && delay == "" {
-			delay = webhook.TelegramRetryAfter(response.Body)
+		if t.telegram {
+			if delay == "" {
+				delay = webhook.TelegramRetryAfter(response.Body)
+			}
+			// A second retry_after in the body must not override the shared pause.
+			_ = response.Body.Close()
+			response.Body = http.NoBody
+			response.ContentLength = 0
 		}
 		t.group.pause(delay)
 		// This shared limiter owns the provider pause. The plugin still applies

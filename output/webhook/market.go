@@ -31,9 +31,9 @@ func marketNotification(alert event.MarketAlert) (string, []*DiscordMessageEmbed
 		const limit = 16
 		crossings := make([]string, 0, min(limit, len(alert.Matches)))
 		for _, match := range alert.Matches[:min(limit, len(alert.Matches))] {
-			crossings = append(crossings, match.Direction+" "+match.Threshold)
+			crossings = append(crossings, match.Direction+" "+match.Threshold+unit)
 		}
-		crossed := strings.Join(crossings, ", ") + unit
+		crossed := strings.Join(crossings, ", ")
 		if extra := len(alert.Matches) - limit; extra > 0 {
 			crossed += fmt.Sprintf(" (+%d more)", extra)
 		}

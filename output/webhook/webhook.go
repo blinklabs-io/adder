@@ -105,6 +105,14 @@ func (w *WebhookOutput) StartContext(ctx context.Context) error {
 }
 
 func (w *WebhookOutput) start(ctx context.Context) error {
+	if w.format == "telegram" {
+		if err := validateTelegramOptions(w.skipVerify, w.username, w.password); err != nil {
+			return err
+		}
+		if _, _, err := telegramTarget(w.url); err != nil {
+			return err
+		}
+	}
 	logger := logging.GetLogger()
 	logger.Info("starting webhook server")
 	if w.statePath != "" {
@@ -584,6 +592,9 @@ func (w *WebhookOutput) sendWebhookData(ctx context.Context, eventType string, d
 	target := w.url
 	if w.format == "telegram" {
 		var chat string
+		if err := validateTelegramOptions(w.skipVerify, w.username, w.password); err != nil {
+			return deliveryAttempt{err: err}
+		}
 		target, chat, err = telegramTarget(target)
 		if err != nil {
 			return deliveryAttempt{err: err}
@@ -652,11 +663,17 @@ func (w *WebhookOutput) sendWebhookData(ctx context.Context, eventType string, d
 		}
 	}
 	defer customTransport.CloseIdleConnections()
-	if w.format == "telegram" {
-		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	}
 	if w.httpClient != nil {
 		client = w.httpClient
+	}
+	if w.format == "telegram" {
+		// Keep the token and alert on the configured endpoint even with an injected client.
+		if tr, ok := client.Transport.(*http.Transport); ok && tr.TLSClientConfig != nil && tr.TLSClientConfig.InsecureSkipVerify {
+			return deliveryAttempt{err: errors.New("cannot disable TLS verification for Telegram")}
+		}
+		restricted := *client
+		restricted.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &restricted
 	}
 	// Send payload
 	// #nosec G704 -- Webhook URL is user-configured and intentionally allowed.
@@ -694,7 +711,7 @@ func (w *WebhookOutput) sendWebhookData(ctx context.Context, eventType string, d
 	// provider's response or token-bearing path in an error.
 	body := &io.LimitedReader{R: resp.Body, N: 1 << 20}
 	retryAfter := resp.Header.Get("Retry-After")
-	if w.format == "telegram" && w.httpClient == nil && resp.StatusCode == http.StatusTooManyRequests && retryAfter == "" {
+	if w.format == "telegram" && resp.StatusCode == http.StatusTooManyRequests && retryAfter == "" {
 		retryAfter = TelegramRetryAfter(body)
 	}
 	if w.format == "telegram" && resp.StatusCode >= 200 && resp.StatusCode < 300 {
