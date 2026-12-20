@@ -18,11 +18,11 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/SundaeSwap-finance/kugo"
 	"github.com/blinklabs-io/adder/event"
 	"github.com/blinklabs-io/adder/plugin"
 	"github.com/blinklabs-io/adder/plugintest"
@@ -187,7 +187,7 @@ func TestInvalidIntersectPointFormat(t *testing.T) {
 	})
 }
 
-func TestGetKupoClient(t *testing.T) {
+func TestGetKupoEndpoint(t *testing.T) {
 	// Setup test server
 	ts := httptest.NewServer(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -200,27 +200,27 @@ func TestGetKupoClient(t *testing.T) {
 	)
 	defer ts.Close()
 
-	t.Run("successful client creation", func(t *testing.T) {
+	t.Run("successful health check", func(t *testing.T) {
 		c := &ChainSync{
 			kupoUrl: ts.URL,
 		}
 
-		client, err := getKupoClient(c)
+		endpoint, err := getKupoEndpoint(c)
 		require.NoError(t, err)
-		assert.NotNil(t, client)
-		assert.NotNil(t, c.kupoClient)
+		assert.NotNil(t, endpoint)
+		assert.NotNil(t, c.kupoEndpoint)
 	})
 
-	t.Run("returns cached client", func(t *testing.T) {
-		mockClient := &kugo.Client{}
+	t.Run("returns cached endpoint", func(t *testing.T) {
+		mockEndpoint := &url.URL{}
 		c := &ChainSync{
-			kupoUrl:    ts.URL,
-			kupoClient: mockClient,
+			kupoUrl:      ts.URL,
+			kupoEndpoint: mockEndpoint,
 		}
 
-		client, err := getKupoClient(c)
+		endpoint, err := getKupoEndpoint(c)
 		require.NoError(t, err)
-		assert.Same(t, mockClient, client)
+		assert.Same(t, mockEndpoint, endpoint)
 	})
 
 	t.Run("health check timeout", func(t *testing.T) {
@@ -238,7 +238,7 @@ func TestGetKupoClient(t *testing.T) {
 			kupoUrl: slowTS.URL,
 		}
 
-		_, err := getKupoClient(c)
+		_, err := getKupoEndpoint(c)
 		require.Error(t, err)
 		assert.Contains(
 			t,
@@ -259,7 +259,7 @@ func TestGetKupoClient(t *testing.T) {
 			kupoUrl: failTS.URL,
 		}
 
-		_, err := getKupoClient(c)
+		_, err := getKupoEndpoint(c)
 		require.Error(t, err)
 		assert.Contains(
 			t,
@@ -273,7 +273,7 @@ func TestGetKupoClient(t *testing.T) {
 			kupoUrl: "http://invalid url",
 		}
 
-		_, err := getKupoClient(c)
+		_, err := getKupoEndpoint(c)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "invalid kupo URL")
 	})
@@ -283,7 +283,7 @@ func TestGetKupoClient(t *testing.T) {
 			kupoUrl: "http://unreachable-host.invalid",
 		}
 
-		_, err := getKupoClient(c)
+		_, err := getKupoEndpoint(c)
 		require.Error(t, err)
 		assert.True(t,
 			strings.Contains(err.Error(), "failed to resolve kupo host") ||

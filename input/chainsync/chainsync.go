@@ -29,9 +29,7 @@ import (
 	"time"
 
 	"github.com/SundaeSwap-finance/kugo"
-	ogmigo "github.com/SundaeSwap-finance/ogmigo/v6/ouroboros/chainsync"
 	"github.com/blinklabs-io/adder/event"
-	"github.com/blinklabs-io/adder/internal/logging"
 	"github.com/blinklabs-io/adder/internal/nodeconn"
 	"github.com/blinklabs-io/adder/plugin"
 	"github.com/blinklabs-io/adder/state"
@@ -79,7 +77,7 @@ type ChainSync struct {
 	plugin.Base
 	statusUpdateFunc   StatusUpdateFunc
 	blockfetchDoneChan chan struct{}
-	kupoClient         *kugo.Client
+	kupoEndpoint       *url.URL
 	// connMu guards oConn. The connection is installed by setupConnection,
 	// read by the chainsync callbacks and the supervisor, and taken by
 	// Stop, which do not all run on the same goroutine. Reach it only
@@ -903,9 +901,9 @@ func (c *ChainSync) updateStatus(
 	}
 }
 
-func getKupoClient(c *ChainSync) (*kugo.Client, error) {
-	if c.kupoClient != nil {
-		return c.kupoClient, nil
+func getKupoEndpoint(c *ChainSync) (*url.URL, error) {
+	if c.kupoEndpoint != nil {
+		return c.kupoEndpoint, nil
 	}
 
 	// Validate URL first
@@ -919,17 +917,6 @@ func getKupoClient(c *ChainSync) (*kugo.Client, error) {
 	if kupoURL.Host == "" {
 		return nil, errors.New("invalid kupo URL host")
 	}
-
-	KugoCustomLogger := logging.NewKugoCustomLoggerWithLogger(
-		logging.GetLoggerForComponent("kupo"),
-	)
-
-	// Create client with timeout
-	k := kugo.New(
-		kugo.WithEndpoint(c.kupoUrl),
-		kugo.WithLogger(KugoCustomLogger),
-		kugo.WithTimeout(defaultKupoTimeout),
-	)
 
 	httpClient := &http.Client{
 		Timeout: 2 * time.Second,
@@ -979,8 +966,35 @@ func getKupoClient(c *ChainSync) (*kugo.Client, error) {
 		)
 	}
 
-	c.kupoClient = k
-	return k, nil
+	c.kupoEndpoint = kupoURL
+	return kupoURL, nil
+}
+
+func kupoOutput(ctx context.Context, base *url.URL, hash string, index uint32) (ledger.TransactionOutput, error) {
+	ctx, cancel := context.WithTimeout(ctx, defaultKupoTimeout)
+	defer cancel()
+	endpoint := base.JoinPath("v1", "matches", fmt.Sprintf("%d@%s", index, hash))
+	// kugo.Match uses an int, so missing and null indices would match output zero.
+	var matches []struct {
+		TransactionID string     `json:"transaction_id"`
+		OutputIndex   *uint32    `json:"output_index"`
+		Address       string     `json:"address"`
+		Value         kugo.Value `json:"value"`
+	}
+	if err := fetchInputJSON(ctx, &http.Client{}, endpoint.String(), &matches); err != nil {
+		return nil, err
+	}
+	if len(matches) != 1 {
+		return nil, errors.New("expected exactly one match")
+	}
+	match := matches[0]
+	if match.TransactionID != hash || match.OutputIndex == nil || *match.OutputIndex != index {
+		return nil, errors.New("output reference mismatch")
+	}
+	if amount, ok := match.Value["ada"]["lovelace"]; !ok || !amount.BigInt().IsUint64() {
+		return nil, errors.New("invalid Kupo output amount")
+	}
+	return NewResolvedTransactionOutput(kugo.Match{Address: match.Address, Value: match.Value})
 }
 
 // resolveTransactionInputs uses one operator-configured source per network.
@@ -1003,29 +1017,16 @@ func resolveTransactionInputs(
 	if len(inputs) == 0 {
 		return nil, nil
 	}
-	k, err := getKupoClient(c)
+	endpoint, err := getKupoEndpoint(c)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get Kupo client: %w", err)
+		return nil, fmt.Errorf("failed to get Kupo endpoint: %w", err)
 	}
 	resolved := make([]ledger.TransactionOutput, 0, len(inputs))
 	for _, input := range inputs {
-		hash, index := input.Id().String(), int(input.Index())
-		// Transaction adds a wildcard index. TxOut encodes exactly index@hash.
-		ctx, cancel := context.WithTimeout(c.Context(), defaultKupoTimeout)
-		matches, err := k.Matches(ctx, kugo.TxOut(ogmigo.NewTxID(hash, index)))
-		cancel()
+		hash, index := input.Id().String(), input.Index()
+		output, err := kupoOutput(c.Context(), endpoint, hash, index)
 		if err != nil {
 			return nil, fmt.Errorf("failed to resolve Kupo output %d@%s: %w", index, hash, err)
-		}
-		if len(matches) != 1 || matches[0].TransactionID != hash || matches[0].OutputIndex != index {
-			return nil, fmt.Errorf("expected one matching Kupo output for %d@%s", index, hash)
-		}
-		if amount, ok := matches[0].Value["ada"]["lovelace"]; !ok || !amount.BigInt().IsUint64() {
-			return nil, errors.New("invalid Kupo output amount")
-		}
-		output, err := NewResolvedTransactionOutput(matches[0])
-		if err != nil {
-			return nil, err
 		}
 		resolved = append(resolved, output)
 	}

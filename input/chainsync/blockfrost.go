@@ -6,10 +6,7 @@ package chainsync
 import (
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -95,39 +92,15 @@ func blockfrostOutputs(ctx context.Context, base, hash string) (map[uint32]spent
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, err
-	}
-	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	// #nosec G704 -- only operator configuration and a ledger transaction hash form this URL.
-	res, err := client.Do(req)
-	if err != nil {
-		// url.Error includes the configured endpoint, which can contain private paths.
-		var requestErr *url.Error
-		if errors.As(err, &requestErr) {
-			err = requestErr.Err
-		}
-		return nil, fmt.Errorf("transaction input lookup failed: %w", err)
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("input lookup HTTP %d", res.StatusCode)
-	}
-	const limit = 4 << 20
-	data, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
-	if err != nil {
-		return nil, fmt.Errorf("read input response: %w", err)
-	}
-	if len(data) > limit {
-		return nil, errors.New("invalid input response size")
-	}
 	var result struct {
 		Hash    string        `json:"hash"`
 		Outputs []spentOutput `json:"outputs"`
 	}
-	if err = json.Unmarshal(data, &result); err != nil {
-		return nil, fmt.Errorf("decode input response: %w", err)
+	client := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	if err := fetchInputJSON(ctx, client, endpoint, &result); err != nil {
+		return nil, err
 	}
 	if result.Hash != hash {
 		return nil, errors.New("input response transaction mismatch")
