@@ -24,6 +24,7 @@ import (
 // Counters distinguish admission, rule matches, plugin submission and loss.
 type Counters struct {
 	InputDropped       uint64 `json:"input_dropped"`
+	LocalDropped       uint64 `json:"local_dropped"`
 	Matched            uint64 `json:"matched"`
 	DestinationDropped uint64 `json:"destination_dropped"`
 	SubmittedToPlugin  uint64 `json:"submitted_to_plugin"`
@@ -33,11 +34,11 @@ type Counters struct {
 	DiagnosticDropped  uint64 `json:"diagnostic_dropped"`
 }
 
-type counterSet struct{ inputDropped, matched, destinationDropped, submitted, pluginErrors, unknown, canceled, diagnosticDropped atomic.Uint64 }
+type counterSet struct{ inputDropped, localDropped, matched, destinationDropped, submitted, pluginErrors, unknown, canceled, diagnosticDropped atomic.Uint64 }
 
 func (c *counterSet) value() Counters {
 	return Counters{
-		InputDropped: c.inputDropped.Load(), Matched: c.matched.Load(),
+		InputDropped: c.inputDropped.Load(), LocalDropped: c.localDropped.Load(), Matched: c.matched.Load(),
 		DestinationDropped: c.destinationDropped.Load(), SubmittedToPlugin: c.submitted.Load(),
 		PluginErrors: c.pluginErrors.Load(), UnknownOutcomes: c.unknown.Load(),
 		Canceled: c.canceled.Load(), DiagnosticDropped: c.diagnosticDropped.Load(),
@@ -58,6 +59,7 @@ type submission struct {
 	weight               int64
 }
 type appliedCustomer struct {
+	localRetired bool // guarded by localMatches.mu
 	cutover      uint64
 	prepared     *preparedCustomer
 	destinations map[string]*destination
@@ -184,7 +186,7 @@ func (r *Router) StartContext(ctx context.Context) error {
 		r.mu.Unlock()
 		if r.feed != nil {
 			r.Go(func() {
-				r.feed.Run(ctx, func() { r.diagnostic(slog.LevelWarn, "Shai feed unavailable, retrying") }, r.dispatch)
+				r.feed.Run(ctx, func() { r.diagnostic(slog.LevelWarn, "Shai WebSocket unavailable, continuing HTTP polling") }, r.dispatch)
 			})
 		}
 		input := r.Input()
@@ -410,7 +412,11 @@ func (c *customerLane) process(i item) {
 				}
 				local.localJSON = localPayload(evt, raw)
 			}
-			r.cloud.local.capture(r, c.id, rule.ID, i.config.prepared.config.Revision, local)
+			if !r.cloud.local.capture(r, c.id, rule.ID, i.config.prepared.config.Revision, local) {
+				c.counters.localDropped.Add(1)
+				r.counters.localDropped.Add(1)
+				r.record("local_dropped", c.id, "", i.occurrence, i.config.prepared.config.Revision, []string{rule.ID})
+			}
 		}
 		for id, destination := range i.config.destinations {
 			if len(i.localJSON) > 0 && !r.cloud.local.explicitLog && id == "local-log" && destination.spec.config.Plugin == "log" {

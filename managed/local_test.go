@@ -5,10 +5,13 @@ package managed
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/blinklabs-io/adder/event"
+	"github.com/stretchr/testify/require"
 )
 
 func TestLocalLatestPerAccountAndRule(t *testing.T) {
@@ -25,7 +28,7 @@ func TestLocalLatestPerAccountAndRule(t *testing.T) {
 	keys := m.keys()
 	batch := map[localKey]localMatch{}
 	for _, key := range keys {
-		batch[key] = m.pop(key)
+		batch[key] = m.pop(key, nil)
 	}
 	if len(batch) != 3 || len(m.keys()) != 0 {
 		t.Fatal("incorrect pending matches")
@@ -57,12 +60,12 @@ func TestLocalPendingBudgetAndReplacement(t *testing.T) {
 	var m localMatches
 	m.capture(r, "alice", "one", 1, item{occurrence: 1, localJSON: make([]byte, 8)})
 	keys := m.keys()
-	m.capture(r, "alice", "two", 1, item{occurrence: 2, localJSON: make([]byte, 8)})
+	require.False(t, m.capture(r, "alice", "two", 1, item{occurrence: 2, localJSON: make([]byte, 8)}))
 	m.capture(r, "alice", "one", 2, item{occurrence: 3, localJSON: make([]byte, 4)})
 	if len(keys) != 1 || len(m.keys()) != 1 || r.memory.Load() != 4 {
 		t.Fatal("Local retained excess data or failed to release the replaced payload")
 	}
-	if match := m.pop(keys[0]); match.Occurrence != 3 {
+	if match := m.pop(keys[0], nil); match.Occurrence != 3 {
 		t.Fatal("flush picked an obsolete match")
 	}
 }
@@ -77,5 +80,64 @@ func TestLocalCloseRejectsLateCapture(t *testing.T) {
 	m.capture(r, "alice", "one", 1, i)
 	if len(m.keys()) != 0 || r.memory.Load() != 0 || r.capacity.Load() != 0 {
 		t.Fatal("Local retained a match after shutdown")
+	}
+}
+
+func TestLocalCutoverRejectsRetiredLane(t *testing.T) {
+	for _, remove := range []bool{true, false} {
+		b := newAcceptanceBundle(t)
+		m := &localMatches{}
+		worker := &cloudWorker{ctx: t.Context(), until: time.Now().Add(time.Minute), local: m}
+		customer := localCustomer("alice")
+		assign := func(gen uint64, assigned bool) {
+			cfg := &cloudConfiguration{Manifest: Manifest{Generation: gen}}
+			if assigned {
+				customer.Revision = gen
+				raw, err := json.Marshal(customer)
+				require.NoError(t, err)
+				cfg.Manifest.Customers = []CustomerRef{{ID: "alice", Revision: gen, File: "alice.json"}}
+				cfg.Customers = map[string]json.RawMessage{"alice.json": raw}
+			}
+			worker.bundle.Store(cfg)
+		}
+		assign(1, true)
+		r := b.start(t, func(r *Router) { r.cloud = worker })
+		active := func() *appliedCustomer {
+			t.Helper()
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			lane := r.lanes[customer.ID]
+			if lane == nil || lane.active == nil {
+				t.Fatal("missing active assignment")
+			}
+			return lane.active
+		}
+		old := active()
+		i := item{occurrence: 1, config: old, localJSON: json.RawMessage("{}")}
+		attempt, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		m.capture(r, "alice", "other", 1, i)
+		inFlight := m.pop(localKey{"alice", "other"}, cancel)
+		r.releaseMemory(int64(cap(inFlight.Event)))
+		m.capture(r, "alice", "blocks", 1, i)
+		require.Len(t, m.keys(), 1)
+		assign(2, !remove)
+		_, err := r.ReloadAll(t.Context(), 2)
+		require.NoError(t, err)
+		require.Empty(t, m.keys(), "pending report survived cutover")
+		require.ErrorIs(t, attempt.Err(), context.Canceled)
+		if remove {
+			assign(3, true)
+			_, err = r.ReloadAll(t.Context(), 3)
+			require.NoError(t, err)
+		}
+		next := active()
+		m.capture(r, "alice", "blocks", customer.Revision, item{occurrence: 3, config: next, localJSON: json.RawMessage("{}")})
+		sent := m.pop(localKey{"alice", "blocks"}, nil)
+		require.Equal(t, uint64(3), sent.Occurrence)
+		r.releaseMemory(int64(cap(sent.Event)))
+		i.occurrence = 2
+		m.capture(r, "alice", "blocks", 1, i)
+		require.Empty(t, m.keys(), "retired lane overwrote flushed report")
 	}
 }

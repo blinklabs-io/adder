@@ -247,6 +247,9 @@ func (r *Router) reloadConfig(parent context.Context, id string, expected uint64
 		if id != "" && id != customer {
 			continue
 		}
+		if r.cloud != nil && r.cloud.local != nil && (prepared[customer] == nil || staged[customer] != nil) {
+			r.cloud.local.retire(r, customer, lane.active)
+		}
 		if prepared[customer] == nil {
 			for _, d := range lane.active.destinations {
 				d.revoke()
