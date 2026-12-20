@@ -44,11 +44,15 @@ type pool struct {
 }
 
 func (p pool) observed() time.Time {
+	return mainnetSlotTime(p.Slot)
+}
+
+func mainnetSlotTime(slot uint64) time.Time {
 	// Mainnet Shelley slots advance once per second.
-	if p.Slot >= 1<<40 {
+	if slot >= 1<<40 {
 		return time.Time{}
 	}
-	return time.Unix(1591566291+int64(p.Slot), 0).UTC()
+	return time.Unix(1591566291+int64(slot), 0).UTC()
 }
 
 func (p pool) valid(now time.Time) bool {

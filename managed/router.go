@@ -441,6 +441,15 @@ func (c *customerLane) process(i item) {
 		if i.event.Type == event.TypeTransaction && d.spec.config.Plugin == "webhook" && (format == "slack" || format == "discord") {
 			names, addresses := matchedNames(i.config.prepared.rules, rules)
 			s.event = i.event.WithMatchedFilters(names, addresses)
+			if r.feed != nil && len(addresses) > 0 {
+				ctx, hasContext := i.event.Context.(event.TransactionContext)
+				tx, hasTx := i.event.Payload.(event.TransactionEvent)
+				if hasContext && hasTx {
+					tx.ADAUSD = r.feed.TransactionUSD(ctx, time.Now())
+					s.event.Payload = tx
+					s.weight += 512
+				}
+			}
 			s.weight += int64(len(names) + 64)
 			for _, addr := range addresses {
 				s.weight += int64(len(addr) + 16)
@@ -489,15 +498,16 @@ func matchedNames(config []compiledRule, sortedIDs []string) (string, []string) 
 		if _, ok := slices.BinarySearch(sortedIDs, rule.ID); !ok {
 			continue
 		}
+		// A sixth matched rule can still identify the other side of a transfer.
 		addresses = append(addresses, rule.Criteria.Addresses...)
+		if len(names) == limit {
+			continue
+		}
 		name := rule.Name
 		if name == "" {
 			name = rule.ID
 		}
 		names = append(names, name)
-		if len(names) == limit {
-			break
-		}
 	}
 	if more := len(sortedIDs) - len(names); more > 0 {
 		names = append(names, fmt.Sprintf("+%d more", more))

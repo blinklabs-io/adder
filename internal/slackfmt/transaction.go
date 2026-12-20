@@ -20,6 +20,10 @@ func transactionText(match event.TransactionContext, tx event.TransactionEvent, 
 	if err != nil {
 		return "", err
 	}
+	if details.BetweenWatched {
+		return fmt.Sprintf("*Transfer between watched addresses* · %s\n%s\nThe only cost was the *%s* network fee.\n*Matched*  `%s`\n<%s|View transaction>",
+			details.Network, details.Movement, details.Fee, escapeLabel.Replace(labels), details.Explorer), nil
+	}
 	movement := details.Movement
 	if movement != "" {
 		movement = "\n" + movement

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/blinklabs-io/adder/event"
@@ -29,6 +30,41 @@ const (
 type Feed struct {
 	httpURL, wsURL string
 	client         *http.Client
+	usd            atomic.Pointer[usdSnapshot]
+}
+
+type usdSnapshot struct {
+	quote     event.ADAUSDQuote
+	refreshed time.Time
+}
+
+func (f *Feed) cacheUSD(alert event.MarketAlert, now time.Time) {
+	if alert.Pair != "ADA/USD" || alert.ValueMicros <= 0 {
+		f.usd.Store(nil)
+		return
+	}
+	f.usd.Store(&usdSnapshot{
+		quote:     event.ADAUSDQuote{Micros: alert.ValueMicros, ObservedAt: alert.ObservedAt},
+		refreshed: now,
+	})
+}
+
+// TransactionUSD reads the qualified quote from the shared feed without I/O.
+// Skip historical replay and stale observations even if the socket is healthy.
+func (f *Feed) TransactionUSD(tx event.TransactionContext, now time.Time) *event.ADAUSDQuote {
+	const maxAge = 5 * time.Minute
+	snapshot := f.usd.Load()
+	if snapshot == nil || tx.NetworkMagic != 764824073 || now.Sub(snapshot.refreshed) > feedGap {
+		return nil
+	}
+	block := mainnetSlotTime(tx.SlotNumber)
+	for _, at := range []time.Time{block, snapshot.quote.ObservedAt} {
+		if age := now.Sub(at); age < -5*time.Second || age > maxAge {
+			return nil
+		}
+	}
+	quote := snapshot.quote
+	return &quote
 }
 
 // NewFeed validates the operator's Shai HTTP or HTTPS origin.
@@ -74,6 +110,7 @@ type observation struct {
 }
 
 func (f *Feed) connected(ctx context.Context, emit func(event.Event)) error {
+	defer f.usd.Store(nil)
 	dialer := *websocket.DefaultDialer
 	dialer.HandshakeTimeout = 4 * time.Second
 	conn, response, err := dialer.DialContext(ctx, f.wsURL, nil)
@@ -120,6 +157,7 @@ func (f *Feed) connected(ctx context.Context, emit func(event.Event)) error {
 		default:
 		}
 		now := time.Now()
+		f.cacheUSD(current["ADA/USD"].payload, now)
 		for k, value := range current {
 			old, exists := previous[k]
 			if !exists || now.Sub(refreshed) > feedGap || value.slot < old.slot ||

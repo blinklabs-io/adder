@@ -104,7 +104,12 @@ Future output adapters must establish lifecycle, allowed events, fanout, retaine
 
 Allow the selected host (`hooks.slack.com` or `discord.com`) on the API and every
 assigned worker. Customers save their own incoming webhook. Alerts use the
-matching filter names, falling back to rule IDs.
+matching filter names, falling back to rule IDs. Each destination gets one
+notification per matching event. Local keeps the latest match per filter.
+
+For a simple ADA transfer between two watched addresses, the alert shows
+the amount, any return to the sender and the fee. Up to five filter names
+appear. All matching address filters count when determining direction.
 
 For direction and change, set `--input-chainsync-blockfrost-url` to a trusted
 Dingo API base ending in `/api/v0` on the worker’s network. Do not configure it together
@@ -124,3 +129,7 @@ also checks every 15 seconds. The first observation after startup, reconnect
 or missing data sets a baseline. A crossing triggers a notification. Spread
 estimates include both pool fees and a fixed 5.28 ADA execution and network
 cost. They are estimates for the specified trade size.
+
+Mainnet transaction alerts can include an estimated USD value using the
+shared Shai feed. Missing or stale quotes, historical events and testnet
+transfers omit the estimate. Raw transaction JSON stays unchanged.

@@ -18,6 +18,7 @@ var hashPattern = regexp.MustCompile("^[a-f0-9]{64}$")
 // Summary contains display values derived from one address-filtered event.
 type Summary struct {
 	Network, Fee, Explorer, Movement string
+	BetweenWatched                   bool
 }
 
 // Summarize uses the source network for both the currency and the explorer.
@@ -36,12 +37,18 @@ func Summarize(match event.TransactionContext, tx event.TransactionEvent, watche
 	if !hashPattern.MatchString(match.TransactionHash) {
 		return Summary{}, errors.New("invalid transaction hash for notification")
 	}
-	return Summary{
+	summary := Summary{
 		Network:  network,
 		Fee:      ada(tx.Fee) + " " + unit,
 		Explorer: "https://" + prefix + "cardanoscan.io/transaction/" + match.TransactionHash,
-		Movement: strings.TrimSpace(movement(tx, watched, unit)),
-	}, nil
+	}
+	if transfer := watchedTransfer(tx, watched, unit); transfer != "" {
+		summary.BetweenWatched = true
+		summary.Movement = transfer
+	} else {
+		summary.Movement = strings.TrimSpace(movement(tx, watched, unit))
+	}
+	return summary, nil
 }
 
 func ada(amount uint64) string {

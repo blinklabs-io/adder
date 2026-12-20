@@ -82,3 +82,30 @@ func TestPoolEligibility(t *testing.T) {
 	p.Network = "preprod"
 	require.False(t, p.valid(now))
 }
+
+func TestTransactionQuoteFreshness(t *testing.T) {
+	f := new(Feed)
+	tx := event.TransactionContext{NetworkMagic: 764824073, SlotNumber: 200_000_000}
+	now := mainnetSlotTime(tx.SlotNumber)
+	q := event.MarketAlert{Pair: "ADA/USD", ValueMicros: 420000, ObservedAt: now}
+	require.Nil(t, f.TransactionUSD(tx, now))
+	f.cacheUSD(q, now)
+	require.Equal(t, &event.ADAUSDQuote{Micros: 420000, ObservedAt: now}, f.TransactionUSD(tx, now.Add(feedGap)))
+	require.Nil(t, f.TransactionUSD(tx, now.Add(feedGap+time.Nanosecond)))
+	for _, magic := range []uint32{1, 2, 0} {
+		require.Nil(t, f.TransactionUSD(event.TransactionContext{NetworkMagic: magic, SlotNumber: tx.SlotNumber}, now))
+	}
+	old := tx
+	old.SlotNumber -= 301
+	require.Nil(t, f.TransactionUSD(old, now))
+	for _, offset := range []time.Duration{-301 * time.Second, 6 * time.Second} {
+		q.ObservedAt = now.Add(offset)
+		f.cacheUSD(q, now)
+		require.Nil(t, f.TransactionUSD(tx, now))
+	}
+	q.ObservedAt = now.Add(-5 * time.Minute)
+	f.cacheUSD(q, now)
+	require.NotNil(t, f.TransactionUSD(tx, now))
+	f.cacheUSD(event.MarketAlert{}, now)
+	require.Nil(t, f.TransactionUSD(tx, now))
+}

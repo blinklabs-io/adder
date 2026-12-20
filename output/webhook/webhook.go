@@ -458,15 +458,22 @@ func managedDiscordTransaction(ctx event.TransactionContext, tx event.Transactio
 			Fields: []*DiscordMessageEmbedField{
 				{Name: "Filter", Value: label},
 				{Name: "Network", Value: details.Network},
-				{Name: "Fee", Value: details.Fee},
-				{Name: "Inputs", Value: strconv.Itoa(len(tx.Inputs))},
-				{Name: "Outputs", Value: strconv.Itoa(len(tx.Outputs))},
-				{Name: "Block Number", Value: strconv.FormatUint(ctx.BlockNumber, 10)},
-				{Name: "Slot Number", Value: strconv.FormatUint(ctx.SlotNumber, 10)},
-				{Name: "Transaction Hash", Value: ctx.TransactionHash},
 			},
 		},
 		Description: strings.ReplaceAll(details.Movement, "*", "**"),
+	}
+	if details.BetweenWatched {
+		msg.Title = "Transfer between watched addresses"
+		msg.Description += "\nThe only cost was the **" + details.Fee + "** network fee."
+	} else {
+		msg.Fields = append(msg.Fields,
+			&DiscordMessageEmbedField{Name: "Fee", Value: details.Fee},
+			&DiscordMessageEmbedField{Name: "Inputs", Value: strconv.Itoa(len(tx.Inputs))},
+			&DiscordMessageEmbedField{Name: "Outputs", Value: strconv.Itoa(len(tx.Outputs))},
+			&DiscordMessageEmbedField{Name: "Block Number", Value: strconv.FormatUint(ctx.BlockNumber, 10)},
+			&DiscordMessageEmbedField{Name: "Slot Number", Value: strconv.FormatUint(ctx.SlotNumber, 10)},
+			&DiscordMessageEmbedField{Name: "Transaction Hash", Value: ctx.TransactionHash},
+		)
 	}
 	return json.Marshal(map[string][]embed{"embeds": {msg}})
 }
