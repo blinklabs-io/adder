@@ -305,6 +305,9 @@ func TestCloudShaiAcrossNetworks(t *testing.T) {
 			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/worker/v1/register":
+					if r.Header.Get("X-Adder-Shai") != "1" {
+						t.Error("missing Shai capability")
+					}
 					var registration cloudRegistration
 					if json.NewDecoder(r.Body).Decode(&registration) != nil || registration.Network != network {
 						t.Error("wrong worker network")

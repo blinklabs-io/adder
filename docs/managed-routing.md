@@ -130,7 +130,8 @@ distinguish a payment from change.
 ## Shai alerts
 
 Set `--shai-origin` or `ADDER_SHAI_ORIGIN` on any worker that receives market
-rules. Use a trusted HTTPS origin or loopback HTTP for tests. Market data comes
+rules. Use a trusted HTTPS origin or loopback HTTP for tests. Registration advertises a configured feed with the optional
+`X-Adder-Shai: 1` header. This flag does not indicate feed health. Market data comes
 from Shai independently of the worker’s ChainSync network. Preview and Preprod
 workers can follow the same mainnet prices and pools. Workers without a feed
 reject market assignments.

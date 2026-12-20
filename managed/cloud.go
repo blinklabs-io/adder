@@ -90,6 +90,7 @@ func (s cloudStatusError) retryable() bool {
 }
 
 type cloudClient struct {
+	shai        bool
 	bundleLimit int64
 	origin      string
 	network     string
@@ -128,6 +129,9 @@ func (c cloudClient) request(ctx context.Context, method, path, token string, bo
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
+	if path == "register" && c.shai {
+		req.Header.Set("X-Adder-Shai", "1")
+	}
 	if strings.HasSuffix(path, "/configuration") {
 		req.Header.Set("X-Adder-Filter-Names", "1")
 	}
@@ -338,6 +342,7 @@ func RunCloud(ctx context.Context, opt CloudOptions, options Options, start func
 		return err
 	}
 	router.cloud = worker
+	client.shai = router.feed != nil
 	// Mirror the loader's eightfold reservation for decoded data plus one manifest.
 	client.bundleLimit = router.options.MaxRetainedSize/8 + router.options.MaxFileSize
 	// Registration and renewals must remain responsive even when the log sink blocks.
