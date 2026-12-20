@@ -408,7 +408,7 @@ func (c *customerLane) process(i item) {
 				}
 				local.localJSON = localPayload(evt, raw)
 			}
-			r.cloud.local.capture(c.id, rule.ID, i.config.prepared.config.Revision, local)
+			r.cloud.local.capture(r, c.id, rule.ID, i.config.prepared.config.Revision, local)
 		}
 		for id, destination := range i.config.destinations {
 			if len(i.localJSON) > 0 && !r.cloud.local.explicitLog && id == "local-log" && destination.spec.config.Plugin == "log" {
