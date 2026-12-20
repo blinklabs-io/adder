@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -85,13 +84,13 @@ func NewFeed(origin string) (*Feed, error) {
 }
 
 // Run holds at most one connection and resets crossing baselines after loss.
-func (f *Feed) Run(ctx context.Context, log *slog.Logger, emit func(event.Event)) {
+func (f *Feed) Run(ctx context.Context, onDisconnect func(), emit func(event.Event)) {
 	for ctx.Err() == nil {
-		err := f.connected(ctx, emit)
+		_ = f.connected(ctx, emit)
 		if ctx.Err() != nil {
 			return
 		}
-		log.Warn("Shai feed unavailable; retrying", "error", err)
+		onDisconnect()
 		timer := time.NewTimer(2 * time.Second)
 		select {
 		case <-ctx.Done():
@@ -103,10 +102,37 @@ func (f *Feed) Run(ctx context.Context, log *slog.Logger, emit func(event.Event)
 }
 
 type observation struct {
-	eventType string
-	payload   event.MarketAlert
-	version   string
-	slot      uint64
+	refreshed         time.Time
+	eventType         string
+	payload           event.MarketAlert
+	version           string
+	buySlot, sellSlot uint64
+}
+
+type observations map[string]observation
+
+func (h observations) update(current map[string]observation, now time.Time, emit func(event.Event)) {
+	// A partial response must neither clear nor refresh another pair's baseline.
+	for key, old := range h {
+		if now.Sub(old.refreshed) > feedGap {
+			delete(h, key)
+		}
+	}
+	for key, value := range current {
+		old, exists := h[key]
+		if exists && (value.buySlot < old.buySlot || value.sellSlot < old.sellSlot || value.payload.ObservedAt.Before(old.payload.ObservedAt)) {
+			delete(current, key)
+			continue
+		}
+		value.refreshed = now
+		h[key] = value
+		if !exists || value.version == old.version || value.payload.ValueMicros == old.payload.ValueMicros {
+			continue
+		}
+		value.payload.PreviousMicros = old.payload.ValueMicros
+		value.payload.Previous = old.payload.Value
+		emit(event.New(value.eventType, now.UTC(), nil, value.payload))
+	}
 }
 
 func (f *Feed) connected(ctx context.Context, emit func(event.Event)) error {
@@ -147,8 +173,7 @@ func (f *Feed) connected(ctx context.Context, emit func(event.Event)) error {
 		}
 	}()
 
-	previous := map[string]observation{}
-	var refreshed time.Time
+	history := make(observations)
 	refresh := func() {
 		current := f.snapshot(ctx)
 		select {
@@ -157,20 +182,8 @@ func (f *Feed) connected(ctx context.Context, emit func(event.Event)) error {
 		default:
 		}
 		now := time.Now()
+		history.update(current, now, emit)
 		f.cacheUSD(current["ADA/USD"].payload, now)
-		for k, value := range current {
-			old, exists := previous[k]
-			if !exists || now.Sub(refreshed) > feedGap || value.slot < old.slot ||
-				value.payload.ObservedAt.Before(old.payload.ObservedAt) || value.version == old.version {
-				continue
-			}
-			value.payload.PreviousMicros = old.payload.ValueMicros
-			value.payload.Previous = old.payload.Value
-			if value.payload.PreviousMicros != value.payload.ValueMicros {
-				emit(event.New(value.eventType, now.UTC(), nil, value.payload))
-			}
-		}
-		previous, refreshed = current, now
 	}
 	refresh()
 	tick := time.NewTicker(reconcile)

@@ -46,7 +46,7 @@ func TestMarketRulesRequireEnabledMainnetFeed(t *testing.T) {
 	_, err = r.compileRule(price)
 	require.Error(t, err)
 	b.options.ShaiOrigin = "http://127.0.0.1"
-	for _, network := range []string{"preview", "preprod"} {
+	for _, network := range []string{"", "preview", "preprod"} {
 		err = RunCloud(t.Context(), CloudOptions{Network: network}, b.options, nil)
 		require.ErrorContains(t, err, "mainnet")
 	}

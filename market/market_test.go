@@ -109,3 +109,63 @@ func TestTransactionQuoteFreshness(t *testing.T) {
 	f.cacheUSD(event.MarketAlert{}, now)
 	require.Nil(t, f.TransactionUSD(tx, now))
 }
+
+func TestRegressiveObservationDoesNotReplayCrossing(t *testing.T) {
+	now := time.Now()
+	history := make(observations)
+	var got []int64
+	for _, v := range []int64{44, 46, 44, 46, 47} {
+		observationTime := now.Add(time.Duration(v) * time.Second)
+		quote := observation{version: observationTime.String(), payload: event.MarketAlert{ObservedAt: observationTime, ValueMicros: v}}
+		history.update(map[string]observation{"ADA/USD": quote}, now, func(evt event.Event) {
+			got = append(got, evt.Payload.(event.MarketAlert).ValueMicros)
+		})
+	}
+	require.Equal(t, []int64{46, 47}, got)
+}
+
+func TestPartialSnapshotExpiresEachPairIndependently(t *testing.T) {
+	start := time.Now()
+	history := make(observations)
+	var got []string
+	observe := func(after time.Duration, pairs ...string) {
+		when := start.Add(after)
+		current := map[string]observation{}
+		for _, pair := range pairs {
+			current[pair] = observation{version: when.String(), payload: event.MarketAlert{Pair: pair, ObservedAt: when, ValueMicros: after.Milliseconds() + 1}}
+		}
+		history.update(current, when, func(evt event.Event) {
+			got = append(got, evt.Payload.(event.MarketAlert).Pair)
+		})
+	}
+	observe(0, "ADA/USD", "NIGHT/ADA", "STRIKE/ADA")
+	observe(feedGap/2, "ADA/USD")
+	observe(feedGap, "NIGHT/ADA")
+	observe(feedGap+time.Second, "ADA/USD", "STRIKE/ADA")
+	require.Equal(t, []string{"ADA/USD", "NIGHT/ADA", "ADA/USD"}, got)
+}
+
+func TestSpreadRejectsRegressingPool(t *testing.T) {
+	now := time.Now()
+	history := make(observations)
+	var got []int64
+	for i, slots := range [][2]uint64{{100, 200}, {220, 150}, {220, 230}} {
+		var buy, sell pool
+		buy.ID, buy.Protocol, buy.Slot = "buy", "minswap-v2", slots[0]
+		sell.ID, sell.Protocol, sell.Slot = "sell", "sundaeswap-v3", slots[1]
+		buy.FeeNum, buy.FeeDenom, sell.FeeNum, sell.FeeDenom = 9970, 10000, 9970, 10000
+		buy.AssetX.Amount, sell.AssetX.Amount = 8_000_000_000_000, 8_000_000_000_000+uint64(i)*1_000_000_000_000
+		buy.AssetY.Amount, sell.AssetY.Amount = 20_000_000_000_000, 20_000_000_000_000
+		buy.AssetY.Class.Name, sell.AssetY.Class.Name = []byte("NIGHT"), []byte("NIGHT")
+		sell.TxHash = string(rune('a' + i))
+		current := map[string]observation{}
+		modelSpreads(current, "NIGHT/ADA", buy, sell)
+		history.update(current, now, func(evt event.Event) {
+			p := evt.Payload.(event.MarketAlert)
+			if p.InputADA == 1000 {
+				got = append(got, p.ValueMicros)
+			}
+		})
+	}
+	require.Equal(t, []int64{23692209}, got)
+}

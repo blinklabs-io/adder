@@ -65,7 +65,7 @@ func validateManagedInput(resolved *plugin.Configuration) error {
 		return err
 	}
 	if managedOptions.ShaiOrigin != "" && (options.String("network") != "mainnet" || options.Uint("network-magic") != 0 && options.Uint("network-magic") != 764824073) {
-		return errors.New("the Shai requires mainnet ChainSync")
+		return errors.New("market alerts require mainnet ChainSync")
 	}
 	if !options.Bool("intersect-tip") || !options.Bool("auto-reconnect") || options.String("state-path") != "" || options.String("intersect-point") != "" {
 		return errors.New("managed live-tail requires intersect-tip, auto-reconnect and no cursor state or intersect-point")

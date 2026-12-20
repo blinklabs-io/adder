@@ -125,8 +125,9 @@ market rules. Use a trusted HTTPS origin or loopback HTTP for tests. Leave it
 unset on Preview and Preprod. A worker without Shai rejects market assignments.
 
 One WebSocket at `/ws/prices` triggers shared price and pool lookups. The worker
-also checks every 15 seconds. The first observation after startup, reconnect
-or missing data sets a baseline. A crossing triggers a notification. Spread
+also checks every 15 seconds. Each pair keeps its baseline through brief data gaps.
+Startup, reconnect or more than 45 seconds without a valid observation
+resets that pair’s baseline. A crossing triggers a notification. Spread
 estimates include both pool fees and a fixed 5.28 ADA execution and network
 cost. They are estimates for the specified trade size.
 

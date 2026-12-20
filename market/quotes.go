@@ -119,7 +119,7 @@ func (f *Feed) snapshot(ctx context.Context) map[string]observation {
 		if value, valid := ratioMicros(strconv.FormatUint(ada.Amount, 10), strconv.FormatUint(token.Amount, 10)); valid {
 			// The curated assets and ADA each use six display decimals.
 			result[pair] = observation{
-				eventType: event.TypePriceThreshold, version: minswap.version(), slot: minswap.Slot,
+				eventType: event.TypePriceThreshold, version: minswap.version(), buySlot: minswap.Slot,
 				payload: event.MarketAlert{Pair: pair, Value: decimal(value), ValueMicros: value, Unit: "ADA per " + pair[:len(pair)-4], Source: "Shai · Minswap V2 spot estimate", ObservedAt: minswap.observed()},
 			}
 		}
@@ -168,7 +168,7 @@ func modelSpreads(result map[string]observation, pair string, buy, sell pool) {
 		value := percent.Int64()
 		key := pair + "/" + buy.Protocol + "/" + strconv.Itoa(int(size))
 		result[key] = observation{
-			eventType: event.TypePriceSpread, version: buy.version() + ";" + sell.version(), slot: max(buy.Slot, sell.Slot),
+			eventType: event.TypePriceSpread, version: buy.version() + ";" + sell.version(), buySlot: buy.Slot, sellSlot: sell.Slot,
 			payload: event.MarketAlert{
 				Pair: pair, Value: decimal(value), ValueMicros: value, Unit: "percent", Source: "Shai pool observations", ObservedAt: minTime(buy.observed(), sell.observed()), InputADA: int(size), NetADA: decimal(net), FeesADA: decimal(estimatedFees),
 				Buy: &event.MarketVenue{Protocol: buy.Protocol, Pool: buy.ID}, Sell: &event.MarketVenue{Protocol: sell.Protocol, Pool: sell.ID},

@@ -183,7 +183,9 @@ func (r *Router) StartContext(ctx context.Context) error {
 		r.ready = true
 		r.mu.Unlock()
 		if r.feed != nil {
-			r.Go(func() { r.feed.Run(ctx, r.options.Logger, r.dispatch) })
+			r.Go(func() {
+				r.feed.Run(ctx, func() { r.diagnostic(slog.LevelWarn, "Shai feed unavailable, retrying") }, r.dispatch)
+			})
 		}
 		input := r.Input()
 		r.Go(func() {
