@@ -122,10 +122,13 @@ appear. All matching address filters count when determining direction.
 For direction and change, set `--input-chainsync-blockfrost-url` to a trusted
 Dingo HTTPS base ending in `/api/v0` on the worker’s network. HTTP is allowed
 on literal loopback addresses. Set ChainSync’s `kupo-url` to `""` if `KUPO_URL`
-is set globally. It adds one synchronous lookup per transaction with spending inputs
-(3 s timeout, 4 MiB response limit). Measure sync lag before enabling it on busy
-networks. Missing inputs can hide spend-only matches. An output alone cannot
-distinguish a payment from change.
+is set globally. Adder looks up each distinct previous transaction once
+and selects the outputs spent by the new transaction. This works before the
+indexer sees the new transaction. Up to four requests run concurrently with a
+shared three-second deadline and a 4 MiB limit per response. Measure sync lag
+before enabling this on busy networks. If a parent is unavailable, Adder emits
+the event without resolved inputs. Spend-only filters may miss it and payment
+direction may be unknown.
 
 ## Shai alerts
 

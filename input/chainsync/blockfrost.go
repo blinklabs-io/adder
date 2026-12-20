@@ -19,6 +19,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/common"
+	"golang.org/x/sync/errgroup"
 )
 
 type inputValue struct {
@@ -26,26 +27,74 @@ type inputValue struct {
 	Quantity string `json:"quantity"`
 }
 type spentOutput struct {
-	Hash       string       `json:"tx_hash"`
-	Index      uint32       `json:"output_index"`
-	Address    string       `json:"address"`
-	Amount     []inputValue `json:"amount"`
-	Reference  bool         `json:"reference"`
-	Collateral bool         `json:"collateral"`
+	Index   *uint32      `json:"output_index"`
+	Address string       `json:"address"`
+	Amount  []inputValue `json:"amount"`
 }
 
-// Only a complete set of spending inputs can distinguish receipt from change.
-// An indexer can return references and collateral too, in a different order.
-func resolveBlockfrost(ctx context.Context, base, hash string, inputs []ledger.TransactionInput) ([]ledger.TransactionOutput, error) {
+// ChainSync can deliver a transaction before the indexer knows its hash.
+// Look up the outputs it spends, even if consumed_by_tx is still null.
+func resolveBlockfrost(ctx context.Context, base string, inputs []ledger.TransactionInput) ([]ledger.TransactionOutput, error) {
 	if len(inputs) == 0 {
 		return nil, nil
 	}
+	// Only ledger order pairs resolved outputs with their spending inputs.
+	positions := make(map[string]map[uint32]int)
+	for i, input := range inputs {
+		hash, index := input.Id().String(), input.Index()
+		if positions[hash] == nil {
+			positions[hash] = make(map[uint32]int)
+		}
+		if _, exists := positions[hash][index]; exists {
+			return nil, errors.New("duplicate spending input")
+		}
+		positions[hash][index] = i
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	group, lookupCtx := errgroup.WithContext(ctx)
+	// Bound fan-out for transactions that consolidate many UTxOs.
+	group.SetLimit(4)
+	resolved := make([]ledger.TransactionOutput, len(inputs))
+	for hash, indexes := range positions {
+		if lookupCtx.Err() != nil {
+			break
+		}
+		group.Go(func() error {
+			outputs, err := blockfrostOutputs(lookupCtx, base, hash)
+			if err != nil {
+				return err
+			}
+			for index, pos := range indexes {
+				out, ok := outputs[index]
+				if !ok {
+					return errors.New("missing spending input")
+				}
+				parsed, err := out.parse()
+				if err != nil {
+					return err
+				}
+				// Each position belongs to exactly one parent.
+				resolved[pos] = parsed
+			}
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return resolved, nil
+}
+
+func blockfrostOutputs(ctx context.Context, base, hash string) (map[uint32]spentOutput, error) {
 	endpoint, err := url.JoinPath(base, "txs", hash, "utxos")
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -74,8 +123,8 @@ func resolveBlockfrost(ctx context.Context, base, hash string, inputs []ledger.T
 		return nil, errors.New("invalid input response size")
 	}
 	var result struct {
-		Hash   string        `json:"hash"`
-		Inputs []spentOutput `json:"inputs"`
+		Hash    string        `json:"hash"`
+		Outputs []spentOutput `json:"outputs"`
 	}
 	if err = json.Unmarshal(data, &result); err != nil {
 		return nil, fmt.Errorf("decode input response: %w", err)
@@ -83,39 +132,17 @@ func resolveBlockfrost(ctx context.Context, base, hash string, inputs []ledger.T
 	if result.Hash != hash {
 		return nil, errors.New("input response transaction mismatch")
 	}
-	type ref struct {
-		hash  string
-		index uint32
-	}
-	byRef := make(map[ref]spentOutput, len(inputs))
-	for _, out := range result.Inputs {
-		if out.Reference || out.Collateral {
-			continue
+	outputs := make(map[uint32]spentOutput, len(result.Outputs))
+	for _, out := range result.Outputs {
+		if out.Index == nil {
+			return nil, errors.New("missing output index")
 		}
-		key := ref{out.Hash, out.Index}
-		if _, exists := byRef[key]; exists {
-			return nil, errors.New("duplicate input")
+		if _, exists := outputs[*out.Index]; exists {
+			return nil, errors.New("duplicate output index")
 		}
-		byRef[key] = out
+		outputs[*out.Index] = out
 	}
-	if len(byRef) != len(inputs) {
-		return nil, errors.New("unexpected spending input count")
-	}
-	resolved := make([]ledger.TransactionOutput, 0, len(inputs))
-	for _, input := range inputs {
-		key := ref{input.Id().String(), input.Index()}
-		out, ok := byRef[key]
-		if !ok {
-			return nil, errors.New("missing spending input")
-		}
-		delete(byRef, key)
-		parsed, err := out.parse()
-		if err != nil {
-			return nil, err
-		}
-		resolved = append(resolved, parsed)
-	}
-	return resolved, nil
+	return outputs, nil
 }
 
 func (out spentOutput) parse() (*ResolvedTransactionOutput, error) {

@@ -987,7 +987,7 @@ func resolveTransactionInputs(
 	c *ChainSync,
 ) ([]ledger.TransactionOutput, error) {
 	if c.blockfrostURL != "" {
-		return resolveBlockfrost(c.Context(), c.blockfrostURL, transaction.Hash().String(), transaction.Inputs())
+		return resolveBlockfrost(c.Context(), c.blockfrostURL, transaction.Inputs())
 	}
 	var resolvedInputs []ledger.TransactionOutput
 
