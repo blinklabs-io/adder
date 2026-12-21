@@ -32,12 +32,56 @@ type localMatch struct {
 // Only the latest event per rule survives a flush interval. A slow API can
 // delay previews but must never stall a customer lane or lease renewal.
 type localMatches struct {
+	tests       map[localKey]localBudget
 	closed      bool
 	explicitLog bool
 	mu          sync.Mutex
 	pending     map[localKey]localMatch
 	sending     string
 	cancel      context.CancelFunc
+}
+
+type localBudget struct {
+	revision uint64
+	left     uint8
+}
+
+// Omitted limits preserve legacy servers. An empty map disables all tests.
+func (m *localMatches) configure(account string, c *preparedCustomer, tests map[string]map[string]uint8) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if tests == nil {
+		return
+	}
+	if m.tests == nil {
+		m.tests = make(map[localKey]localBudget)
+	}
+	for _, rule := range c.rules {
+		left := tests[account][rule.ID]
+		if left > 0 && left <= 3 {
+			m.tests[localKey{account, rule.ID}] = localBudget{c.config.Revision, left}
+		}
+	}
+}
+
+// A new occurrence may already be queued while the final POST is in flight.
+func (m *localMatches) received(r *Router, key localKey, revision uint64, exhausted bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	budget, ok := m.tests[key]
+	if !ok || budget.revision != revision {
+		return
+	}
+	if budget.left > 1 && !exhausted {
+		budget.left--
+		m.tests[key] = budget
+		return
+	}
+	delete(m.tests, key)
+	if pending, ok := m.pending[key]; ok {
+		delete(m.pending, key)
+		r.releaseMemory(int64(cap(pending.Event)))
+	}
 }
 
 // Each lane processes occurrences in order. Fence retired configurations
@@ -48,6 +92,9 @@ func (m *localMatches) capture(r *Router, account, rule string, revision uint64,
 	defer m.mu.Unlock()
 	if m.closed || (i.config != nil && i.config.localRetired) {
 		return false
+	}
+	if m.tests != nil && m.tests[key].revision != revision {
+		return true
 	}
 	old, ok := m.pending[key]
 	if (ok && old.Occurrence >= i.occurrence) || (!ok && len(m.pending) >= 256) {
@@ -73,6 +120,11 @@ func (m *localMatches) retire(r *Router, account string, old *appliedCustomer) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	old.localRetired = true
+	for key := range m.tests {
+		if key.account == account {
+			delete(m.tests, key)
+		}
+	}
 	if m.sending == account && m.cancel != nil {
 		m.cancel()
 	}
@@ -138,6 +190,11 @@ func (m *localMatches) publish(ctx context.Context, r *Router, client cloudClien
 				err := client.request(attempt, http.MethodPost, path, token, match, nil)
 				stop()
 				r.releaseMemory(int64(cap(match.Event)))
+				exhausted := errors.Is(err, cloudStatusError(http.StatusGone))
+				if err == nil || exhausted {
+					m.received(r, key, match.Revision, exhausted)
+					continue
+				}
 				if err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 					reason := "transport error"
 					var status cloudStatusError

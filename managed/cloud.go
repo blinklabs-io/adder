@@ -72,10 +72,11 @@ type cloudLeaseResponse struct {
 }
 
 type cloudConfiguration struct {
-	Network     string                     `json:"network,omitempty"`
-	Manifest    Manifest                   `json:"manifest"`
-	Customers   map[string]json.RawMessage `json:"customers"`
-	Credentials map[string]json.RawMessage `json:"credentials"`
+	LocalTests  map[string]map[string]uint8 `json:"local_tests,omitempty"`
+	Network     string                      `json:"network,omitempty"`
+	Manifest    Manifest                    `json:"manifest"`
+	Customers   map[string]json.RawMessage  `json:"customers"`
+	Credentials map[string]json.RawMessage  `json:"credentials"`
 }
 
 type cloudStatusError int
@@ -129,6 +130,9 @@ func (c cloudClient) request(ctx context.Context, method, path, token string, bo
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
+	if path == "register" {
+		req.Header.Set("X-Adder-Local-Tests", "1")
+	}
 	if path == "register" && c.shai {
 		req.Header.Set("X-Adder-Shai", "1")
 	}

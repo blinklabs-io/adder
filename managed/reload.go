@@ -293,6 +293,11 @@ func (r *Router) reloadConfig(parent context.Context, id string, expected uint64
 		result.Revisions[customer] = configuration.config.Revision
 	}
 	for customer, next := range staged {
+		if r.cloud != nil && r.cloud.local != nil {
+			if bundle := r.cloud.bundle.Load(); bundle != nil {
+				r.cloud.local.configure(customer, next.prepared, bundle.LocalTests)
+			}
+		}
 		for _, rule := range next.prepared.rules {
 			r.configured(customer, next.prepared.config.Revision, rule.Rule)
 		}

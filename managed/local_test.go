@@ -141,3 +141,29 @@ func TestLocalCutoverRejectsRetiredLane(t *testing.T) {
 		require.Empty(t, m.keys(), "retired lane overwrote flushed report")
 	}
 }
+
+func TestOptInStopsAfterThreeReports(t *testing.T) {
+	var m localMatches
+	r := &Router{options: Options{MaxRetainedSize: 4096}}
+	c := &preparedCustomer{config: Customer{Revision: 2}, rules: []compiledRule{{Rule: Rule{ID: "one"}}, {Rule: Rule{ID: "two"}}}}
+	m.configure("alice", c, map[string]map[string]uint8{"alice": {"one": 3}})
+	key := localKey{"alice", "one"}
+	for n := uint64(1); n <= 4; n++ {
+		i := item{occurrence: n, localJSON: json.RawMessage("{}")}
+		m.capture(r, "alice", "two", 2, i)
+		m.capture(r, "bob", "one", 2, i)
+		m.capture(r, "alice", "one", 2, i)
+		if n == 4 {
+			require.Empty(t, m.keys())
+			break
+		}
+		require.Equal(t, []localKey{key}, m.keys())
+		got := m.pop(key, nil)
+		r.releaseMemory(int64(cap(got.Event)))
+		if n == 3 {
+			m.capture(r, "alice", "one", 2, item{occurrence: 5, localJSON: json.RawMessage("{}")})
+		}
+		m.received(r, key, 2, false)
+	}
+	require.Zero(t, r.memory.Load())
+}
