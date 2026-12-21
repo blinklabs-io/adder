@@ -150,7 +150,7 @@ func TestOptInStopsAfterThreeReports(t *testing.T) {
 	var m localMatches
 	r := &Router{options: Options{MaxRetainedSize: 4096}}
 	c := &preparedCustomer{config: Customer{Revision: 2}, rules: []compiledRule{{Rule: Rule{ID: "one"}}, {Rule: Rule{ID: "two"}}}}
-	m.configure(r, "alice", c, map[string]map[string]uint8{"alice": {"one": 3}})
+	m.configure(r, map[string]*preparedCustomer{"alice": c}, map[string]map[string]uint8{"alice": {"one": 3}})
 	key := localKey{"alice", "one"}
 	for n := uint64(1); n <= 4; n++ {
 		i := item{occurrence: n, localJSON: json.RawMessage("{}")}
@@ -209,12 +209,12 @@ func TestLateLocalResponseAfterReassignment(t *testing.T) {
 	c := &preparedCustomer{config: Customer{Revision: 1}, rules: []compiledRule{{Rule: Rule{ID: "one"}}}}
 	tests := map[string]map[string]uint8{"alice": {"one": 1}}
 	key := localKey{"alice", "one"}
-	m.configure(r, "alice", c, tests)
+	m.configure(r, map[string]*preparedCustomer{"alice": c}, tests)
 	m.capture(r, "alice", "one", 1, item{occurrence: 1, localJSON: json.RawMessage("{}")})
 	old := m.pop(key, nil)
 	r.releaseMemory(int64(cap(old.Event)))
 	m.retire(r, "alice", &appliedCustomer{})
-	m.configure(r, "alice", c, tests)
+	m.configure(r, map[string]*preparedCustomer{"alice": c}, tests)
 	m.capture(r, "alice", "one", 1, item{occurrence: 2, localJSON: json.RawMessage("{}")})
 	m.received(r, key, old.Revision, true)
 	require.Equal(t, []localKey{key}, m.keys(), "late response ended replacement test")
@@ -231,7 +231,7 @@ func TestLocalReportResponseHandling(t *testing.T) {
 		var m localMatches
 		c := &preparedCustomer{config: Customer{Revision: 1}, rules: []compiledRule{{Rule: Rule{ID: "blocks"}}}}
 		tests := map[string]map[string]uint8{"alice": {"blocks": 2}}
-		m.configure(r, "alice", c, tests)
+		m.configure(r, map[string]*preparedCustomer{"alice": c}, tests)
 		var requests int
 		client := cloudClient{origin: "https://example.test", client: &http.Client{Transport: heartbeatTransport(func(req *http.Request) (*http.Response, error) {
 			requests++
@@ -251,7 +251,7 @@ func TestLocalReportResponseHandling(t *testing.T) {
 				m.retire(r, "alice", &appliedCustomer{})
 				c.config.Revision++
 			}
-			m.configure(r, "alice", c, tests)
+			m.configure(r, map[string]*preparedCustomer{"alice": c}, tests)
 			m.capture(r, "alice", "blocks", c.config.Revision, item{occurrence: n, localJSON: json.RawMessage("{}")})
 			time.Sleep(2 * time.Second)
 			synctest.Wait()
@@ -266,7 +266,7 @@ func TestLocalReloadWhileReceiptInFlight(t *testing.T) {
 	r := &Router{options: Options{MaxRetainedSize: 1024}}
 	c := &preparedCustomer{config: Customer{Revision: 1}, rules: []compiledRule{{Rule: Rule{ID: "blocks"}}}}
 	key := localKey{"alice", "blocks"}
-	m.configure(r, "alice", c, map[string]map[string]uint8{"alice": {"blocks": 3}})
+	m.configure(r, map[string]*preparedCustomer{"alice": c}, map[string]map[string]uint8{"alice": {"blocks": 3}})
 	for n := uint64(1); n <= 3; n++ {
 		m.capture(r, "alice", "blocks", 1, item{occurrence: n, localJSON: json.RawMessage("{}")})
 		sent := m.pop(key, nil)
@@ -274,10 +274,71 @@ func TestLocalReloadWhileReceiptInFlight(t *testing.T) {
 		r.releaseMemory(int64(cap(sent.Event)))
 		if n == 1 {
 			// The server persisted this receipt before the HTTP response arrived.
-			m.configure(r, "alice", c, map[string]map[string]uint8{"alice": {"blocks": 2}})
+			m.configure(r, map[string]*preparedCustomer{"alice": c}, map[string]map[string]uint8{"alice": {"blocks": 2}})
 		}
 		m.received(r, key, 1, false)
 	}
 	m.capture(r, "alice", "blocks", 1, item{occurrence: 4, localJSON: json.RawMessage("{}")})
 	require.Empty(t, m.keys())
+}
+
+func TestLocalExhaustionSurvivesReassignment(t *testing.T) {
+	var m localMatches
+	r := &Router{options: Options{MaxRetainedSize: 1024}}
+	c := &preparedCustomer{config: Customer{Revision: 1}, rules: []compiledRule{{Rule: Rule{ID: "one"}}}}
+	tests := map[string]map[string]uint8{"alice": {"one": 1}}
+	key := localKey{"alice", "one"}
+	m.configure(r, map[string]*preparedCustomer{"alice": c}, tests)
+	m.capture(r, "alice", "one", 1, item{occurrence: 1, localJSON: json.RawMessage("{}")})
+	sent := m.pop(key, nil)
+	r.releaseMemory(int64(cap(sent.Event)))
+	m.received(r, key, sent.Revision, false)
+	m.retire(r, "alice", &appliedCustomer{})
+	m.configure(r, map[string]*preparedCustomer{"alice": c}, tests)
+	m.capture(r, "alice", "one", 1, item{occurrence: 2, localJSON: json.RawMessage("{}")})
+	require.Empty(t, m.keys())
+}
+
+func TestLocalEmptyBundleEnablesLimits(t *testing.T) {
+	b := newAcceptanceBundle(t)
+	m := &localMatches{}
+	worker := &cloudWorker{ctx: t.Context(), until: time.Now().Add(time.Minute), local: m}
+	worker.bundle.Store(&cloudConfiguration{
+		Manifest:   Manifest{Generation: 1, Customers: []CustomerRef{}},
+		Customers:  map[string]json.RawMessage{},
+		LocalTests: map[string]map[string]uint8{},
+	})
+	r := b.start(t, func(r *Router) { r.cloud = worker })
+	raw, err := json.Marshal(localCustomer("alice"))
+	require.NoError(t, err)
+	worker.bundle.Store(&cloudConfiguration{
+		Manifest:  Manifest{Generation: 2, Customers: []CustomerRef{{ID: "alice", Revision: 1, File: "alice.json"}}},
+		Customers: map[string]json.RawMessage{"alice.json": raw},
+	})
+	_, err = r.ReloadAll(t.Context(), 2)
+	require.NoError(t, err)
+	m.capture(r, "alice", "blocks", 1, item{occurrence: 1, localJSON: json.RawMessage("{}")})
+	require.Empty(t, m.keys())
+}
+
+func TestLocalLegacyGoneIsDiagnostic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		r := &Router{
+			options:     Options{MaxRetainedSize: 4096},
+			cloud:       &cloudWorker{ctx: ctx, until: time.Now().Add(time.Minute)},
+			diagnostics: make(chan diagnosticEntry, 1),
+		}
+		var m localMatches
+		client := cloudClient{origin: "https://example.test", client: &http.Client{Transport: heartbeatTransport(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusGone, Body: io.NopCloser(strings.NewReader(""))}, nil
+		})}}
+		m.capture(r, "alice", "blocks", 1, item{occurrence: 1, localJSON: json.RawMessage("{}")})
+		go m.publish(ctx, r, client, "worker/matches", "fixture")
+		synctest.Wait()
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		require.Len(t, r.diagnostics, 1)
+	})
 }

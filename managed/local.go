@@ -48,7 +48,7 @@ type localBudget struct {
 
 // Older servers omit local_tests. Once a lease receives explicit limits,
 // missing entries mean off. Only a new customer revision can refill a test.
-func (m *localMatches) configure(r *Router, account string, c *preparedCustomer, tests map[string]map[string]uint8) {
+func (m *localMatches) configure(r *Router, prepared map[string]*preparedCustomer, tests map[string]map[string]uint8) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.tests == nil {
@@ -57,10 +57,17 @@ func (m *localMatches) configure(r *Router, account string, c *preparedCustomer,
 		}
 		m.tests = make(map[string]localBudget)
 	}
+	for account, c := range prepared {
+		m.configureAccount(r, account, c, tests[account])
+	}
+}
+
+// Caller holds m.mu.
+func (m *localMatches) configureAccount(r *Router, account string, c *preparedCustomer, limits map[string]uint8) {
 	old, exists := m.tests[account]
 	budget := localBudget{revision: c.config.Revision, left: make(map[string]uint8)}
 	for _, rule := range c.rules {
-		left := tests[account][rule.ID]
+		left := limits[rule.ID]
 		if left > 3 {
 			left = 0
 		}
@@ -79,18 +86,22 @@ func (m *localMatches) configure(r *Router, account string, c *preparedCustomer,
 }
 
 // A new occurrence may already be queued while the final POST is in flight.
-func (m *localMatches) received(r *Router, key localKey, revision uint64, exhausted bool) {
+func (m *localMatches) received(r *Router, key localKey, revision uint64, exhausted bool) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.tests == nil {
+		return false
+	}
 	budget := m.tests[key.account]
 	if m.sending != key || budget.revision != revision || budget.left[key.rule] == 0 {
-		return
+		return true
 	}
 	budget.left[key.rule]--
 	if exhausted || budget.left[key.rule] == 0 {
 		delete(budget.left, key.rule)
 		m.discard(r, key)
 	}
+	return true
 }
 
 // Caller holds m.mu. Forget a retired request even if the same revision
@@ -148,7 +159,7 @@ func (m *localMatches) retire(r *Router, account string, old *appliedCustomer) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	old.localRetired = true
-	delete(m.tests, account)
+	// Keep the last budget per identity, bounded by the router revision history.
 	if m.sending.account == account {
 		m.cancelRequest()
 	}
@@ -215,8 +226,10 @@ func (m *localMatches) publish(ctx context.Context, r *Router, client cloudClien
 				r.releaseMemory(int64(cap(match.Event)))
 				exhausted := errors.Is(err, cloudStatusError(http.StatusGone))
 				if err == nil || exhausted {
-					m.received(r, key, match.Revision, exhausted)
-					continue
+					limited := m.received(r, key, match.Revision, exhausted)
+					if err == nil || limited {
+						continue
+					}
 				}
 				if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 					reason := "transport error"

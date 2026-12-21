@@ -291,10 +291,10 @@ func (r *Router) reloadConfig(parent context.Context, id string, expected uint64
 	result = ReloadResult{Generation: manifest.Generation, Revisions: map[string]uint64{}, Cutover: cutover}
 	for customer, configuration := range prepared {
 		result.Revisions[customer] = configuration.config.Revision
-		if r.cloud != nil && r.cloud.local != nil {
-			if bundle := r.cloud.bundle.Load(); bundle != nil {
-				r.cloud.local.configure(r, customer, configuration, bundle.LocalTests)
-			}
+	}
+	if r.cloud != nil && r.cloud.local != nil {
+		if bundle := r.cloud.bundle.Load(); bundle != nil {
+			r.cloud.local.configure(r, prepared, bundle.LocalTests)
 		}
 	}
 	for customer, next := range staged {
