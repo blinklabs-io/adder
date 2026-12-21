@@ -342,3 +342,28 @@ func TestLocalLegacyGoneIsDiagnostic(t *testing.T) {
 		require.Len(t, r.diagnostics, 1)
 	})
 }
+
+func TestLocalLegacyReceiptCannotSpendNewLimit(t *testing.T) {
+	for _, gone := range []bool{false, true} {
+		var m localMatches
+		r := &Router{options: Options{MaxRetainedSize: 1024}}
+		key := localKey{"alice", "blocks"}
+		c := &preparedCustomer{config: Customer{Revision: 1}, rules: []compiledRule{{Rule: Rule{ID: key.rule}}}}
+		capture := func(n uint64) {
+			m.capture(r, key.account, key.rule, 1, item{occurrence: n, localJSON: json.RawMessage("{}")})
+		}
+		capture(1)
+		legacy := m.pop(key, nil)
+		r.releaseMemory(int64(cap(legacy.Event)))
+		m.configure(r, map[string]*preparedCustomer{key.account: c}, map[string]map[string]uint8{key.account: {key.rule: 1}})
+		capture(2)
+		m.received(r, key, legacy.Revision, gone)
+		next := m.pop(key, nil)
+		require.Equal(t, uint64(2), next.Occurrence, "legacy response (gone=%t) discarded the new test", gone)
+		r.releaseMemory(int64(cap(next.Event)))
+		m.received(r, key, next.Revision, false)
+		capture(3)
+		require.Empty(t, m.keys())
+		require.Zero(t, r.memory.Load())
+	}
+}

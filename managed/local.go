@@ -38,6 +38,7 @@ type localMatches struct {
 	mu          sync.Mutex
 	pending     map[localKey]localMatch
 	sending     localKey
+	budgeted    bool
 	cancel      context.CancelFunc
 }
 
@@ -89,7 +90,7 @@ func (m *localMatches) configureAccount(r *Router, account string, c *preparedCu
 func (m *localMatches) received(r *Router, key localKey, revision uint64, exhausted bool) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.tests == nil {
+	if !m.budgeted {
 		return false
 	}
 	budget := m.tests[key.account]
@@ -183,6 +184,8 @@ func (m *localMatches) pop(key localKey, cancel context.CancelFunc) localMatch {
 	defer m.mu.Unlock()
 	match := m.pending[key]
 	m.sending, m.cancel = key, cancel
+	// Limits can first arrive while a legacy POST is in flight at the same revision.
+	m.budgeted = m.tests != nil
 	delete(m.pending, key)
 	return match
 }
