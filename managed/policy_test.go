@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -33,7 +34,7 @@ func TestManagedOutboundAddressPolicy(t *testing.T) {
 	for _, host := range b.options.AllowedHosts[:11] {
 		t.Run(host, func(t *testing.T) {
 			target := &url.URL{Scheme: "https", Host: net.JoinHostPort(host, "443")}
-			require.Error(t, r.allowedURL(target))
+			require.Error(t, r.allowedURL(target, "adder"))
 		})
 	}
 	for _, raw := range []string{
@@ -42,16 +43,16 @@ func TestManagedOutboundAddressPolicy(t *testing.T) {
 	} {
 		target, err := url.Parse(raw)
 		require.NoError(t, err)
-		require.Error(t, r.allowedURL(target))
+		require.Error(t, r.allowedURL(target, "adder"))
 	}
 	public, err := url.Parse("https://example.com/events")
 	require.NoError(t, err)
-	require.NoError(t, r.allowedURL(public))
+	require.NoError(t, r.allowedURL(public, "adder"))
 	local, err := url.Parse("http://127.0.0.1:43210/events")
 	require.NoError(t, err)
-	require.Error(t, r.allowedURL(local))
+	require.Error(t, r.allowedURL(local, "adder"))
 	r.options.AllowLocalTargets = true
-	require.NoError(t, r.allowedURL(local))
+	require.NoError(t, r.allowedURL(local, "adder"))
 }
 
 func TestManagedConnectionChecksResolvedAddresses(t *testing.T) {
@@ -62,7 +63,7 @@ func TestManagedConnectionChecksResolvedAddresses(t *testing.T) {
 	require.NoError(t, err)
 	target, err := url.Parse("https://localhost:43210/events")
 	require.NoError(t, err)
-	require.NoError(t, r.allowedURL(target), "an allowed hostname alone does not authorize its resolved addresses")
+	require.NoError(t, r.allowedURL(target, "adder"), "an allowed hostname alone does not authorize its resolved addresses")
 	transport := r.transport(&limitGroup{interval: time.Millisecond})
 	t.Cleanup(transport.base.CloseIdleConnections)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -277,7 +278,7 @@ func TestTelegramRetryAfterPausesSharedGroup(t *testing.T) {
 	group := &limitGroup{interval: 3 * time.Second}
 	transport := r.transport(group)
 	defer transport.base.CloseIdleConnections()
-	transport.telegram = true
+	transport.format = "telegram"
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, sink.URL, nil)
 	require.NoError(t, err)
 	before := time.Now()
@@ -287,4 +288,113 @@ func TestTelegramRetryAfterPausesSharedGroup(t *testing.T) {
 	require.Equal(t, http.StatusTooManyRequests, res.StatusCode)
 	require.Equal(t, http.NoBody, res.Body)
 	require.True(t, group.next.After(before.Add(29*time.Second)), "ignored Telegram retry_after")
+}
+
+func TestCloudCustomerWebhookPolicy(t *testing.T) {
+	r, err := New(Options{AllowedHosts: []string{"hooks.slack.com", "discord.com", "api.telegram.org"}})
+	require.NoError(t, err)
+	target, err := url.Parse("https://events.customer.example/receive")
+	require.NoError(t, err)
+	require.Error(t, r.allowedURL(target, "adder"), "file routes still require approved hosts")
+	r.cloud = &cloudWorker{ctx: t.Context(), until: time.Now().Add(time.Minute)}
+	for _, tc := range []struct {
+		raw, format string
+		ok          bool
+	}{
+		{"https://events.customer.example/receive", "adder", true},
+		{"https://EVENTS.customer.example:443/receive?key=fixture", "adder", true},
+		{"https://events.customer.example:0443/receive", "adder", true},
+		{"https://events.customer.example:0444/receive", "adder", false},
+		{"https://events.customer.example:444/receive", "adder", false},
+		{"https://events.customer.example:/receive", "adder", false},
+		{"https://user@events.customer.example/receive", "adder", false},
+		{"https://events.customer.example./receive", "adder", false},
+		{"http://events.customer.example/receive", "adder", false},
+		{"https://169.254.169.254/", "adder", false},
+		{"https://[::ffff:127.0.0.1]/", "adder", false},
+		{"https://metadata.google.internal", "adder", false},
+		{"https://adder-api.default.svc.cluster.local", "adder", false},
+		{"https://hooks.slack.com/", "adder", false},
+		{"https://api.telegram.org/", "adder", false},
+		{"https://discord.com/", "adder", false},
+		{"https://discord.com/", "discord", true},
+		{"https://discord.com/", "slack", false},
+		{"https://fake.example/", "slack", false},
+		{"https://events.customer.example/", "", false},
+	} {
+		u, err := url.Parse(tc.raw)
+		require.NoError(t, err)
+		require.Equal(t, tc.ok, r.allowedURL(u, tc.format) == nil, tc.raw)
+	}
+	d := Destination{ID: "receiver", Plugin: "webhook", Options: map[string]string{"format": "adder"}, LimitGroup: target.Hostname(), IntervalMS: 2000}
+	values := map[string]any{"url": target.String(), "format": "adder"}
+	require.NoError(t, r.validateDestination("alice", d, values))
+	d.IntervalMS--
+	require.Error(t, r.validateDestination("alice", d, values))
+	r.options.AllowLocalTargets = true
+	require.ErrorContains(t, r.validateDestination("alice", d, values), "at least 2000")
+	d.Options = nil
+	delete(values, "format")
+	require.ErrorContains(t, r.validateDestination("alice", d, values), "at least 2000")
+	d.IntervalMS = 2000
+	delete(values, "format")
+	require.NoError(t, r.validateDestination("alice", d, values))
+	require.Equal(t, "adder", values["format"])
+	r.options.AllowedHosts = append(r.options.AllowedHosts, "127.0.0.1")
+	d.IntervalMS, d.LimitGroup = 1, "127.0.0.1:9000"
+	values["url"] = "http://127.0.0.1:9000/events"
+	require.NoError(t, r.validateDestination("alice", d, values))
+	for _, a := range []string{"169.254.169.254", "168.63.129.16", "0.1.2.3", "64:ff9b::a00:1", "::ffff:10.0.1.2", "2002:7f00:1::", "3fff::1"} {
+		require.False(t, r.allowedIP(netip.MustParseAddr(a)), a)
+	}
+}
+
+func TestCloudWebhookCooldown(t *testing.T) {
+	now := time.Now()
+	var c webhookCooldown
+	for range 4 {
+		c.observe(now, http.StatusBadGateway)
+	}
+	c.observe(now, http.StatusTooManyRequests)
+	require.False(t, c.paused(now))
+	c.observe(now, 0)
+	require.True(t, c.paused(now.Add(5*time.Minute-time.Nanosecond)))
+	now = now.Add(5 * time.Minute)
+	require.False(t, c.paused(now))
+	c.observe(now, http.StatusNoContent)
+	c.observe(now, http.StatusBadRequest)
+	require.False(t, c.paused(now))
+	c.observe(now, http.StatusGone)
+	require.True(t, c.paused(now))
+}
+
+func TestCloudCooldownIsolatedByDestination(t *testing.T) {
+	var calls atomic.Int64
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusGone)
+	}))
+	defer sink.Close()
+	r, err := New(Options{AllowedHosts: []string{"127.0.0.1"}, AllowLocalTargets: true})
+	require.NoError(t, err)
+	r.cloud = &cloudWorker{ctx: t.Context(), until: time.Now().Add(time.Minute)}
+	group := &limitGroup{}
+	first, second := r.transport(group), r.transport(group)
+	for _, tr := range []*limitedTransport{first, second} {
+		tr.format = "adder"
+		t.Cleanup(tr.base.CloseIdleConnections)
+	}
+	for _, tr := range []*limitedTransport{first, first, second} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, sink.URL, nil)
+		require.NoError(t, err)
+		paused := tr.cooldown.paused(time.Now())
+		res, err := tr.RoundTrip(req)
+		if paused {
+			require.ErrorContains(t, err, "paused")
+			continue
+		}
+		require.NoError(t, err)
+		require.NoError(t, res.Body.Close())
+	}
+	require.EqualValues(t, 2, calls.Load())
 }

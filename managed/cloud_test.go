@@ -245,7 +245,7 @@ func TestCloudValidatesOriginAndEnrollment(t *testing.T) {
 }
 
 func TestCloudAssignmentRoutesToWebhook(t *testing.T) {
-	for _, mode := range []string{"success", "stalled", "rate-limited"} {
+	for _, mode := range []string{"success", "stalled", "rate-limited", "recovery"} {
 		t.Run(mode, func(t *testing.T) {
 			testCloudWebhook(t, mode)
 		})
@@ -276,13 +276,19 @@ func testCloudWebhook(t *testing.T, mode string) {
 			t.Error("unexpected delivery")
 		}
 		switch mode {
+		case "recovery":
+			if calls.Load() == 1 {
+				<-r.Context().Done()
+			} else {
+				w.WriteHeader(http.StatusNoContent)
+			}
 		case "stalled":
 			select {
 			case <-r.Context().Done():
 			case <-unblock:
 			}
 		case "rate-limited":
-			w.Header().Set("Retry-After", "60")
+			w.Header().Set("Retry-After", "86400")
 			w.WriteHeader(http.StatusTooManyRequests)
 		default:
 			w.WriteHeader(http.StatusNoContent)
@@ -292,7 +298,7 @@ func testCloudWebhook(t *testing.T, mode string) {
 	defer close(unblock)
 	customer := localCustomer("alice")
 	customer.Destinations = []Destination{{
-		ID: "remote", Plugin: "webhook", Options: map[string]string{"format": "adder"},
+		ID: "remote", Plugin: "webhook",
 		Credentials: map[string]CredentialRef{"url": {File: "hook.json", Version: 1}},
 		LimitGroup:  receiver.Listener.Addr().String(), IntervalMS: 1,
 	}}
@@ -342,9 +348,13 @@ func testCloudWebhook(t *testing.T, mode string) {
 	defer cancel()
 	ready := make(chan *Router, 1)
 	stopped := make(chan error, 1)
+	options := Options{AllowLocalTargets: true, AllowedHosts: []string{"127.0.0.1"}}
+	if mode == "recovery" {
+		options.SendTimeout = 800 * time.Millisecond
+	}
 	go func() {
 		stopped <- RunCloud(ctx, CloudOptions{APIOrigin: server.URL, EnrollmentToken: enrollment},
-			Options{AllowLocalTargets: true, AllowedHosts: []string{"127.0.0.1"}},
+			options,
 			func(ctx context.Context, router *Router) (func() error, error) {
 				if err := router.StartContext(ctx); err != nil {
 					return nil, err
@@ -370,6 +380,17 @@ func testCloudWebhook(t *testing.T, mode string) {
 	case <-ctx.Done():
 		t.Error("no delivery")
 	}
+	if mode == "rate-limited" || mode == "recovery" {
+		router.dispatch(block("queued"))
+	}
+	if mode == "recovery" {
+		select {
+		case got := <-delivered:
+			require.Equal(t, "queued", got)
+		case <-ctx.Done():
+			t.Fatal("timed out receiver prevented the next event")
+		}
+	}
 	if mode == "rate-limited" {
 		router.mu.Lock()
 		var transport *limitedTransport
@@ -387,8 +408,13 @@ func testCloudWebhook(t *testing.T, mode string) {
 			_, waiting := transport.quotaTime()
 			return waiting
 		}, 3*time.Second, time.Millisecond, "did not observe Retry-After")
+		transport.group.mu.Lock()
+		wait := time.Until(transport.group.next)
+		transport.group.mu.Unlock()
+		require.LessOrEqual(t, wait, time.Minute)
+		require.Greater(t, wait, 50*time.Second)
 	}
-	if mode != "success" {
+	if mode == "stalled" {
 		router.dispatch(block("queued"))
 	}
 	cancel()
@@ -400,9 +426,11 @@ func testCloudWebhook(t *testing.T, mode string) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("worker did not stop")
 	}
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("expected one webhook request, got %d", got)
+	wantCalls := int32(1)
+	if mode == "recovery" {
+		wantCalls = 2
 	}
+	require.Equal(t, wantCalls, calls.Load())
 }
 
 func TestCloudBundleRejectsMissingAndOversizedSecrets(t *testing.T) {

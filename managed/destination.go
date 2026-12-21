@@ -116,7 +116,12 @@ func (r *Router) prepareDestination(ctx context.Context, customer string, spec p
 			return nil, err
 		}
 		d.transport = r.transport(group)
-		d.transport.telegram = spec.config.Options["format"] == "telegram"
+		d.transport.format = spec.values["format"].(string)
+		if r.cloud != nil && d.transport.format == "adder" {
+			// One best-effort attempt per event. Retrying a paused or slow
+			// receiver here can exhaust SendTimeout and revoke the route.
+			webhook.WithRetryConfig(0, 0, 0)(p)
+		}
 		p.SetHTTPClient(&http.Client{Transport: d.transport, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("managed redirects forbidden") }})
 		p.SetLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
 		p.SetProcessingObserver(observer)

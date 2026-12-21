@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -144,22 +145,30 @@ func (r *Router) validateDestination(customer string, d Destination, values map[
 				return errors.New("webhook secrets require credential references")
 			}
 		}
+		if _, ok := values["format"]; !ok {
+			values["format"] = "adder"
+		}
+		format, _ := values["format"].(string)
+		if format != "adder" && format != "discord" && format != "slack" && format != "telegram" {
+			return errors.New("invalid webhook format")
+		}
 		raw, _ := values["url"].(string)
 		u, err := url.Parse(raw)
-		if err != nil || r.allowedURL(u) != nil {
+		if err != nil || r.allowedURL(u, format) != nil {
 			return errors.New("webhook target forbidden")
 		}
 		// A customer cannot split one origin's quota into independent groups.
 		if d.LimitGroup != quotaAuthority(u) || d.IntervalMS < 1 || d.IntervalMS > 60000 {
 			return errors.New("limit_group must equal canonical target authority and interval_ms must be 1..60000")
 		}
-		if format, ok := values["format"]; ok && format != "adder" && format != "discord" && format != "slack" && format != "telegram" {
-			return errors.New("invalid webhook format")
+		local := r.options.AllowLocalTargets && u.Hostname() == "127.0.0.1"
+		if r.cloud != nil && format == "adder" && !local && d.IntervalMS < 2000 {
+			return errors.New("cloud JSON webhooks require interval_ms of at least 2000")
 		}
-		if values["format"] == "slack" && d.IntervalMS < 1000 {
+		if format == "slack" && d.IntervalMS < 1000 {
 			return errors.New("slack interval_ms must be at least 1000")
 		}
-		if values["format"] == "discord" && d.IntervalMS < 2000 {
+		if format == "discord" && d.IntervalMS < 2000 {
 			return errors.New("discord interval_ms must be at least 2000; Retry-After remains authoritative")
 		}
 	default:
@@ -186,15 +195,51 @@ func quotaAuthority(u *url.URL) string {
 	return host
 }
 
-func (r *Router) allowedURL(u *url.URL) error {
+// Require an absolute public DNS name. A numeric suffix can be interpreted
+// as a noncanonical IP address by some URL parsers.
+var webhookHost = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?[.])+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+func publicWebhookHost(host string) bool {
+	if len(host) > 253 || !webhookHost.MatchString(host) {
+		return false
+	}
+	for _, suffix := range []string{".local", ".localhost", ".internal", ".arpa", ".onion", ".svc", ".cluster"} {
+		if strings.HasSuffix(host, suffix) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Router) allowedHost(host, format string) bool {
+	approved := slices.Contains(r.options.AllowedHosts, host)
+	if r.cloud == nil || (r.options.AllowLocalTargets && host == "127.0.0.1") {
+		return approved
+	}
+	switch host {
+	case "hooks.slack.com", "hooks.slack-gov.com":
+		return approved && format == "slack"
+	case "discord.com":
+		return approved && format == "discord"
+	case "api.telegram.org":
+		return approved && format == "telegram"
+	default:
+		return format == "adder" && publicWebhookHost(host)
+	}
+}
+
+func (r *Router) allowedURL(u *url.URL, format string) error {
 	if u == nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
 		return errors.New("target forbidden")
 	}
 	host := strings.ToLower(u.Hostname())
-	if !slices.Contains(r.options.AllowedHosts, host) {
+	if !r.allowedHost(host, format) || u.Opaque != "" {
 		return errors.New("target forbidden")
 	}
 	ip, iperr := netip.ParseAddr(host)
+	if r.cloud != nil && host != "127.0.0.1" && (u.Scheme != "https" || quotaAuthority(u) != host || strings.HasSuffix(u.Host, ":")) {
+		return errors.New("cloud webhooks require HTTPS on port 443")
+	}
 	if u.Scheme != "https" && (u.Scheme != "http" || !r.options.AllowLocalTargets || iperr != nil || !ip.IsLoopback()) {
 		return errors.New("target scheme forbidden")
 	}
@@ -210,7 +255,13 @@ func (r *Router) allowedURL(u *url.URL) error {
 	return nil
 }
 
+var globalIPv6 = netip.MustParsePrefix("2000::/3")
+
 var deniedNetworks = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("192.88.99.0/24"),
+	netip.MustParsePrefix("168.63.129.16/32"), // Azure platform virtual IP
+	netip.MustParsePrefix("2001::/23"), netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("3fff::/20"),
 	netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("192.0.0.0/24"),
 	netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.18.0.0/15"),
 	netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24"),
@@ -221,6 +272,9 @@ func (r *Router) allowedIP(ip netip.Addr) bool {
 	ip = ip.Unmap()
 	if ip.IsLoopback() {
 		return r.options.AllowLocalTargets
+	}
+	if ip.Is6() && !globalIPv6.Contains(ip) {
+		return false
 	}
 	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
 		return false
@@ -306,6 +360,10 @@ func (g *limitGroup) wait(ctx context.Context, leaseDone <-chan struct{}) error 
 }
 
 func (g *limitGroup) pause(header string) {
+	g.pauseUntil(header, time.Time{})
+}
+
+func (g *limitGroup) pauseUntil(header string, ceiling time.Time) {
 	var until time.Time
 	if seconds, err := strconv.ParseUint(strings.TrimSpace(header), 10, 32); err == nil {
 		until = time.Now().Add(time.Duration(seconds) * time.Second)
@@ -314,6 +372,9 @@ func (g *limitGroup) pause(header string) {
 	} else {
 		until = time.Now().Add(time.Second)
 	}
+	if !ceiling.IsZero() && until.After(ceiling) {
+		until = ceiling
+	}
 	g.mu.Lock()
 	if until.After(g.next) {
 		g.next = until
@@ -321,8 +382,40 @@ func (g *limitGroup) pause(header string) {
 	g.mu.Unlock()
 }
 
+// A broken customer endpoint must not pause healthy routes on the same host.
+// The next event after the cooldown probes recovery without a background job.
+type webhookCooldown struct {
+	mu       sync.Mutex
+	failures int
+	until    time.Time
+}
+
+func (c *webhookCooldown) paused(now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return now.Before(c.until)
+}
+
+func (c *webhookCooldown) observe(now time.Time, status int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case status >= 200 && status < 300:
+		c.failures = 0
+		c.until = time.Time{}
+	case status == http.StatusTooManyRequests:
+		// The origin limiter already honors Retry-After.
+	default:
+		c.failures++
+		if c.failures >= 5 || status == http.StatusGone {
+			c.until = now.Add(5 * time.Minute)
+		}
+	}
+}
+
 type limitedTransport struct {
-	telegram    bool
+	cooldown    webhookCooldown
+	format      string
 	base        *http.Transport
 	group       *limitGroup
 	router      *Router
@@ -377,11 +470,15 @@ func (b *cancelBody) Close() error {
 }
 
 func (t *limitedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if err := t.router.allowedURL(req.URL); err != nil {
+	if err := t.router.allowedURL(req.URL, t.format); err != nil {
 		return nil, err
 	}
 	if t.router.cloud != nil && !t.router.cloud.canDeliver() {
 		return nil, errors.New("delivery lease expired")
+	}
+	customerJSON := t.router.cloud != nil && t.format == "adder"
+	if customerJSON && t.cooldown.paused(time.Now()) {
+		return nil, errors.New("webhook temporarily paused")
 	}
 	if err := t.wait(req.Context()); err != nil {
 		return nil, err
@@ -390,8 +487,19 @@ func (t *limitedTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	if t.router.cloud != nil && !t.router.cloud.canDeliver() {
 		return nil, errors.New("delivery lease expired")
 	}
-	ctx, cancel := context.WithTimeout(req.Context(), 5*time.Second)
+	timeout := 5 * time.Second
+	if customerJSON {
+		timeout = min(timeout, t.router.options.SendTimeout/2)
+	}
+	ctx, cancel := context.WithTimeout(req.Context(), timeout)
 	response, err := t.base.RoundTrip(req.Clone(ctx))
+	if customerJSON && req.Context().Err() == nil {
+		status := 0
+		if response != nil {
+			status = response.StatusCode
+		}
+		t.cooldown.observe(time.Now(), status)
+	}
 	if err != nil {
 		cancel()
 	} else {
@@ -399,7 +507,7 @@ func (t *limitedTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	}
 	if response != nil && response.StatusCode == http.StatusTooManyRequests {
 		delay := response.Header.Get("Retry-After")
-		if t.telegram {
+		if t.format == "telegram" {
 			if delay == "" {
 				delay = webhook.TelegramRetryAfter(response.Body)
 			}
@@ -408,7 +516,12 @@ func (t *limitedTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 			response.Body = http.NoBody
 			response.ContentLength = 0
 		}
-		t.group.pause(delay)
+		if customerJSON {
+			// A receiver must not indefinitely stall other customers on this origin.
+			t.group.pauseUntil(delay, time.Now().Add(time.Minute))
+		} else {
+			t.group.pause(delay)
+		}
 		// This shared limiter owns the provider pause. The plugin still applies
 		// its bounded retry backoff, but must not wait for this quota twice.
 		response.Header.Del("Retry-After")
@@ -418,19 +531,35 @@ func (t *limitedTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 
 func (r *Router) transport(group *limitGroup) *limitedTransport {
 	transport := &http.Transport{TLSHandshakeTimeout: 5 * time.Second, ResponseHeaderTimeout: 5 * time.Second, IdleConnTimeout: 10 * time.Second, MaxIdleConnsPerHost: 1}
+	limited := &limitedTransport{base: transport, group: group, router: r, changed: make(chan struct{}, 1)}
 	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
-		if err != nil || !slices.Contains(r.options.AllowedHosts, strings.ToLower(host)) {
+		if err != nil || !r.allowedHost(strings.ToLower(host), limited.format) {
 			return nil, errors.New("connection target forbidden")
+		}
+		// Never apply the pod DNS search suffix to a customer-supplied name.
+		if r.cloud != nil && net.ParseIP(host) == nil {
+			if number, err := strconv.Atoi(port); err != nil || number != 443 {
+				return nil, errors.New("connection port forbidden")
+			}
+			port = "443"
+			host += "."
 		}
 		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		if err != nil || len(ips) == 0 {
 			return nil, errors.New("target resolution failed")
 		}
+		if r.cloud != nil && host != "127.0.0.1" {
+			for _, ip := range ips {
+				if ip.Unmap().IsLoopback() {
+					return nil, errors.New("resolved address forbidden")
+				}
+			}
+		}
 		dialer := net.Dialer{}
 		return r.dialResolved(ctx, network, port, ips, dialer.DialContext)
 	}
-	return &limitedTransport{base: transport, group: group, router: r, changed: make(chan struct{}, 1)}
+	return limited
 }
 
 func (r *Router) dialResolved(ctx context.Context, network, port string, ips []netip.Addr, dial func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
