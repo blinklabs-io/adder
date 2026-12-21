@@ -20,6 +20,19 @@ The CLI registers at `POST /worker/v1/register` with the resolved ChainSync netw
 
 It uses the returned worker ID and bearer token for `POST heartbeat`, `GET configuration` and `POST applied` under `/worker/v1/{id}/`. The configuration contains the manifest plus customer and credential maps keyed by filename. These stay in memory. An empty assignment is valid. Log destinations use `--managed-log-dir` or a temporary directory removed on shutdown.
 
+Workers advertise `X-Adder-Local-Tests: 1` at registration. A server can include
+`"local_tests":{"alice":{"blocks":2}}` in the configuration to request two more
+Local reports for Alice's blocks filter. Counts range from one to three.
+An empty map or explicit `null` disables all tests. Servers that omit the field retain legacy
+reporting until the first explicit limits on that lease.
+
+Successful responses count toward the limit. HTTP 410 ends a limited test early.
+Legacy requests still log HTTP 410 and never consume a newly enabled test.
+An unchanged revision keeps its count unless the server disables the test.
+On reassignment, the lower of the saved and incoming counts applies.
+Advance the customer revision to restart a test. The server should persist
+remaining counts with accepted reports so replacement workers resume correctly.
+
 When registration returns `X-Adder-Local-Matches: 1`, Adder also posts the newest match per account and rule to `POST /worker/v1/{id}/matches`. This best-effort path flushes every two seconds, holds up to 256 pending keys and summarizes events over 64 KiB. A full queue or memory budget drops the new preview and increments `local_dropped`. Removing or replacing an assignment discards its queued reports and cancels any active report. Webhooks and heartbeats run independently. Set `--managed-log-dir` explicitly to keep writing the fallback `local-log` file as well.
 
 Heartbeats run independently of reloads, every five seconds or halfway through the remaining lease if sooner. The worker discards superseded assignments before switching routes. A failed reload retains the previous configuration. A missed renewal retries while the lease is valid. When the lease expires, the worker stops new attempts, cancels in-flight deliveries and exits. A receiver may already have processed a canceled request, so its outcome is uncertain. A supervisor must restart the worker to register again.

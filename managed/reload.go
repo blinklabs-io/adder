@@ -110,16 +110,22 @@ func (r *Router) reloadConfig(parent context.Context, id string, expected uint64
 	if err != nil {
 		return result, err
 	}
-	nextHistory, historyWeight, err := advanceHistory(r.history, prepared, r.options)
+	var limits map[string]map[string]uint8
+	if r.cloud != nil && r.cloud.local != nil {
+		if bundle := r.cloud.bundle.Load(); bundle != nil {
+			limits = bundle.LocalTests
+		}
+	}
+	nextHistory, historyWeight, err := advanceHistory(r.history, prepared, limits, r.options)
 	if err != nil {
 		return result, err
 	}
 	historyDelta := historyWeight - r.historyWeight
-	if !r.reserve(historyDelta) {
+	if historyDelta > 0 && !r.reserve(historyDelta) {
 		return result, errors.New("revision history budget exceeded")
 	}
 	defer func() {
-		if err != nil {
+		if err != nil && historyDelta > 0 {
 			r.releaseMemory(historyDelta)
 		}
 	}()
@@ -291,6 +297,12 @@ func (r *Router) reloadConfig(parent context.Context, id string, expected uint64
 	result = ReloadResult{Generation: manifest.Generation, Revisions: map[string]uint64{}, Cutover: cutover}
 	for customer, configuration := range prepared {
 		result.Revisions[customer] = configuration.config.Revision
+	}
+	if r.cloud != nil && r.cloud.local != nil {
+		r.cloud.local.configure(r, prepared, limits)
+	}
+	if historyDelta < 0 {
+		r.releaseMemory(-historyDelta)
 	}
 	for customer, next := range staged {
 		for _, rule := range next.prepared.rules {

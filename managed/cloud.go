@@ -71,7 +71,24 @@ type cloudLeaseResponse struct {
 	LeaseMS      int64  `json:"lease_ms"`
 }
 
+type localTestLimits map[string]map[string]uint8
+
+// Only an omitted field permits legacy reporting. A null map from a
+// server with no active tests must not enable every filter.
+func (l *localTestLimits) UnmarshalJSON(data []byte) error {
+	var limits map[string]map[string]uint8
+	if err := json.Unmarshal(data, &limits); err != nil {
+		return err
+	}
+	if limits == nil {
+		limits = make(localTestLimits)
+	}
+	*l = limits
+	return nil
+}
+
 type cloudConfiguration struct {
+	LocalTests  localTestLimits            `json:"local_tests,omitzero"`
 	Network     string                     `json:"network,omitempty"`
 	Manifest    Manifest                   `json:"manifest"`
 	Customers   map[string]json.RawMessage `json:"customers"`
@@ -129,8 +146,11 @@ func (c cloudClient) request(ctx context.Context, method, path, token string, bo
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	if path == "register" && c.shai {
-		req.Header.Set("X-Adder-Shai", "1")
+	if path == "register" {
+		req.Header.Set("X-Adder-Local-Tests", "1")
+		if c.shai {
+			req.Header.Set("X-Adder-Shai", "1")
+		}
 	}
 	if strings.HasSuffix(path, "/configuration") {
 		req.Header.Set("X-Adder-Filter-Names", "1")
