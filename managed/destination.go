@@ -116,7 +116,7 @@ func (r *Router) prepareDestination(ctx context.Context, customer string, spec p
 			return nil, err
 		}
 		d.transport = r.transport(group)
-		d.transport.telegram = spec.config.Options["format"] == "telegram"
+		d.transport.format = spec.config.Options["format"]
 		p.SetHTTPClient(&http.Client{Transport: d.transport, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("managed redirects forbidden") }})
 		p.SetLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
 		p.SetProcessingObserver(observer)

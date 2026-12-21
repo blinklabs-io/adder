@@ -8,7 +8,9 @@ The normal HTTP API and `/events` observer are not started in managed mode. Glob
 
 ## Leased workers
 
-Set `--cloud-api-origin` to an HTTPS origin and supply `ADDER_CLOUD_WORKER_TOKEN` through the process environment. Plain HTTP is limited to literal loopback addresses for tests. Keep the default output and omit the file configuration, credential and operator token flags. Assignments select the destinations. Keep the same ChainSync and destination restrictions.
+Set `--cloud-api-origin` to an HTTPS origin and supply `ADDER_CLOUD_WORKER_TOKEN` through the process environment. Plain HTTP is limited to literal loopback addresses for tests. Keep the default output and omit the file configuration, credential and operator token flags. Assignments select the destinations. Cloud JSON webhooks accept public HTTPS hostnames on port 443 without a host list. File-based routes still require explicit hosts. Cloud workers check every resolved address before connecting and reject redirects. Keep network egress restricted to prevent access to internal services.
+
+JSON destinations require at least two seconds between attempts per origin. Five consecutive failed attempts or HTTP 410 pause that destination for five minutes. The next event tests recovery. HTTP 429 follows the shared origin quota. Paused deliveries are best effort and are not replayed.
 
 Upgrade the API in mainnet-only mode first. For existing workers and bodyless registrations, keep the original registration, heartbeat and configuration response fields. Older workers reject unknown fields. Upgrade all workers before requiring named enrollment or enabling a second network.
 
@@ -110,7 +112,7 @@ seconds apart per host and honors Telegram's `retry_after`. No bot polling runs.
 
 ## Transaction alerts
 
-Allow each selected host on the API and every
+Allow each messaging provider host on the API and every
 assigned worker. Customers save their own incoming webhook. Alerts use the
 matching filter names, falling back to rule IDs. Each destination gets one
 notification per matching event. Local keeps the latest match per filter.
