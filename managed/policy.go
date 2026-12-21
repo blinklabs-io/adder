@@ -145,25 +145,30 @@ func (r *Router) validateDestination(customer string, d Destination, values map[
 				return errors.New("webhook secrets require credential references")
 			}
 		}
+		if _, ok := values["format"]; !ok {
+			values["format"] = "adder"
+		}
+		format, _ := values["format"].(string)
+		if format != "adder" && format != "discord" && format != "slack" && format != "telegram" {
+			return errors.New("invalid webhook format")
+		}
 		raw, _ := values["url"].(string)
 		u, err := url.Parse(raw)
-		if err != nil || r.allowedURL(u, d.Options["format"]) != nil {
+		if err != nil || r.allowedURL(u, format) != nil {
 			return errors.New("webhook target forbidden")
 		}
 		// A customer cannot split one origin's quota into independent groups.
 		if d.LimitGroup != quotaAuthority(u) || d.IntervalMS < 1 || d.IntervalMS > 60000 {
 			return errors.New("limit_group must equal canonical target authority and interval_ms must be 1..60000")
 		}
-		if format, ok := values["format"]; ok && format != "adder" && format != "discord" && format != "slack" && format != "telegram" {
-			return errors.New("invalid webhook format")
-		}
-		if r.cloud != nil && values["format"] == "adder" && !r.options.AllowLocalTargets && d.IntervalMS < 2000 {
+		local := r.options.AllowLocalTargets && u.Hostname() == "127.0.0.1"
+		if r.cloud != nil && format == "adder" && !local && d.IntervalMS < 2000 {
 			return errors.New("cloud JSON webhooks require interval_ms of at least 2000")
 		}
-		if values["format"] == "slack" && d.IntervalMS < 1000 {
+		if format == "slack" && d.IntervalMS < 1000 {
 			return errors.New("slack interval_ms must be at least 1000")
 		}
-		if values["format"] == "discord" && d.IntervalMS < 2000 {
+		if format == "discord" && d.IntervalMS < 2000 {
 			return errors.New("discord interval_ms must be at least 2000; Retry-After remains authoritative")
 		}
 	default:
@@ -232,7 +237,7 @@ func (r *Router) allowedURL(u *url.URL, format string) error {
 		return errors.New("target forbidden")
 	}
 	ip, iperr := netip.ParseAddr(host)
-	if r.cloud != nil && host != "127.0.0.1" && (u.Scheme != "https" || (u.Port() != "" && u.Port() != "443") || strings.HasSuffix(u.Host, ":")) {
+	if r.cloud != nil && host != "127.0.0.1" && (u.Scheme != "https" || quotaAuthority(u) != host || strings.HasSuffix(u.Host, ":")) {
 		return errors.New("cloud webhooks require HTTPS on port 443")
 	}
 	if u.Scheme != "https" && (u.Scheme != "http" || !r.options.AllowLocalTargets || iperr != nil || !ip.IsLoopback()) {
@@ -355,6 +360,10 @@ func (g *limitGroup) wait(ctx context.Context, leaseDone <-chan struct{}) error 
 }
 
 func (g *limitGroup) pause(header string) {
+	g.pauseUntil(header, time.Time{})
+}
+
+func (g *limitGroup) pauseUntil(header string, ceiling time.Time) {
 	var until time.Time
 	if seconds, err := strconv.ParseUint(strings.TrimSpace(header), 10, 32); err == nil {
 		until = time.Now().Add(time.Duration(seconds) * time.Second)
@@ -362,6 +371,9 @@ func (g *limitGroup) pause(header string) {
 		until = date
 	} else {
 		until = time.Now().Add(time.Second)
+	}
+	if !ceiling.IsZero() && until.After(ceiling) {
+		until = ceiling
 	}
 	g.mu.Lock()
 	if until.After(g.next) {
@@ -475,7 +487,11 @@ func (t *limitedTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	if t.router.cloud != nil && !t.router.cloud.canDeliver() {
 		return nil, errors.New("delivery lease expired")
 	}
-	ctx, cancel := context.WithTimeout(req.Context(), 5*time.Second)
+	timeout := 5 * time.Second
+	if customerJSON {
+		timeout = min(timeout, t.router.options.SendTimeout/2)
+	}
+	ctx, cancel := context.WithTimeout(req.Context(), timeout)
 	response, err := t.base.RoundTrip(req.Clone(ctx))
 	if customerJSON && req.Context().Err() == nil {
 		status := 0
@@ -500,7 +516,12 @@ func (t *limitedTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 			response.Body = http.NoBody
 			response.ContentLength = 0
 		}
-		t.group.pause(delay)
+		if customerJSON {
+			// A receiver must not indefinitely stall other customers on this origin.
+			t.group.pauseUntil(delay, time.Now().Add(time.Minute))
+		} else {
+			t.group.pause(delay)
+		}
 		// This shared limiter owns the provider pause. The plugin still applies
 		// its bounded retry backoff, but must not wait for this quota twice.
 		response.Header.Del("Retry-After")
@@ -518,9 +539,10 @@ func (r *Router) transport(group *limitGroup) *limitedTransport {
 		}
 		// Never apply the pod DNS search suffix to a customer-supplied name.
 		if r.cloud != nil && net.ParseIP(host) == nil {
-			if port != "443" {
+			if number, err := strconv.Atoi(port); err != nil || number != 443 {
 				return nil, errors.New("connection port forbidden")
 			}
+			port = "443"
 			host += "."
 		}
 		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)

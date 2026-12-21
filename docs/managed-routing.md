@@ -10,7 +10,9 @@ The normal HTTP API and `/events` observer are not started in managed mode. Glob
 
 Set `--cloud-api-origin` to an HTTPS origin and supply `ADDER_CLOUD_WORKER_TOKEN` through the process environment. Plain HTTP is limited to literal loopback addresses for tests. Keep the default output and omit the file configuration, credential and operator token flags. Assignments select the destinations. Cloud JSON webhooks accept public HTTPS hostnames on port 443 without a host list. File-based routes still require explicit hosts. Cloud workers check every resolved address before connecting and reject redirects. Keep network egress restricted to prevent access to internal services.
 
-JSON destinations require at least two seconds between attempts per origin. Five consecutive failed attempts or HTTP 410 pause that destination for five minutes. The next event tests recovery. HTTP 429 follows the shared origin quota. Paused deliveries are best effort and are not replayed.
+Cloud JSON delivery makes one attempt per event. Public destinations require at least two seconds between attempts per origin. Five failures without a success or one HTTP 410 pause that destination for five minutes. HTTP 429 pauses the shared JSON origin for up to one minute and does not count toward the five failures. The next event after the pause tests recovery. Missed events are not replayed.
+
+Before enabling public JSON destinations, upgrade every worker and verify the assignment was applied. Before rolling back, remove unlisted JSON destinations and verify the new generation on each worker. One incompatible destination can reject the whole assignment.
 
 Upgrade the API in mainnet-only mode first. For existing workers and bodyless registrations, keep the original registration, heartbeat and configuration response fields. Older workers reject unknown fields. Upgrade all workers before requiring named enrollment or enabling a second network.
 

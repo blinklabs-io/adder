@@ -303,6 +303,8 @@ func TestCloudCustomerWebhookPolicy(t *testing.T) {
 	}{
 		{"https://events.customer.example/receive", "adder", true},
 		{"https://EVENTS.customer.example:443/receive?key=fixture", "adder", true},
+		{"https://events.customer.example:0443/receive", "adder", true},
+		{"https://events.customer.example:0444/receive", "adder", false},
 		{"https://events.customer.example:444/receive", "adder", false},
 		{"https://events.customer.example:/receive", "adder", false},
 		{"https://user@events.customer.example/receive", "adder", false},
@@ -329,6 +331,19 @@ func TestCloudCustomerWebhookPolicy(t *testing.T) {
 	require.NoError(t, r.validateDestination("alice", d, values))
 	d.IntervalMS--
 	require.Error(t, r.validateDestination("alice", d, values))
+	r.options.AllowLocalTargets = true
+	require.ErrorContains(t, r.validateDestination("alice", d, values), "at least 2000")
+	d.Options = nil
+	delete(values, "format")
+	require.ErrorContains(t, r.validateDestination("alice", d, values), "at least 2000")
+	d.IntervalMS = 2000
+	delete(values, "format")
+	require.NoError(t, r.validateDestination("alice", d, values))
+	require.Equal(t, "adder", values["format"])
+	r.options.AllowedHosts = append(r.options.AllowedHosts, "127.0.0.1")
+	d.IntervalMS, d.LimitGroup = 1, "127.0.0.1:9000"
+	values["url"] = "http://127.0.0.1:9000/events"
+	require.NoError(t, r.validateDestination("alice", d, values))
 	for _, a := range []string{"169.254.169.254", "168.63.129.16", "0.1.2.3", "64:ff9b::a00:1", "::ffff:10.0.1.2", "2002:7f00:1::", "3fff::1"} {
 		require.False(t, r.allowedIP(netip.MustParseAddr(a)), a)
 	}
