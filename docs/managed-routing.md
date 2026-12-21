@@ -26,8 +26,10 @@ Local reports for Alice's blocks filter. Counts range from one to three.
 An empty map disables all tests. Servers that omit the field retain legacy
 reporting until the first explicit limits on that lease.
 
-Successful responses count toward the limit. HTTP 410 ends a test early.
-An unchanged revision keeps its local count unless the server disables the test.
+Successful responses count toward the limit. HTTP 410 ends a limited test early.
+Legacy requests still log HTTP 410 and never consume a newly enabled test.
+An unchanged revision keeps its count unless the server disables the test.
+On reassignment, the lower of the saved and incoming counts applies.
 Advance the customer revision to restart a test. The server should persist
 remaining counts with accepted reports so replacement workers resume correctly.
 

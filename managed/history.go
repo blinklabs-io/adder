@@ -14,6 +14,7 @@ type credentialRevision struct {
 }
 
 type customerRevision struct {
+	localWeight  int64
 	revision     uint64
 	digest       [32]byte
 	destinations map[string]map[string]credentialRevision
@@ -28,7 +29,7 @@ type revisionState struct {
 // Keep only the latest revision per identity, including removed identities, so
 // deleting and re-adding a route cannot reset its revision or credential guards.
 // Identity counts are bounded for the whole run, not just the active roster.
-func advanceHistory(previous map[string]customerRevision, prepared map[string]*preparedCustomer, options Options) (map[string]customerRevision, int64, error) {
+func advanceHistory(previous map[string]customerRevision, prepared map[string]*preparedCustomer, limits map[string]map[string]uint8, options Options) (map[string]customerRevision, int64, error) {
 	next := make(map[string]customerRevision, len(previous)+len(prepared))
 	identities := make(map[string]string, len(previous)+len(prepared))
 	for id, old := range previous {
@@ -50,6 +51,13 @@ func advanceHistory(previous map[string]customerRevision, prepared map[string]*p
 			return nil, 0, errors.New("customer content changed without advancing revision")
 		}
 		updated := customerRevision{revision: p.config.Revision, digest: p.digest, destinations: map[string]map[string]credentialRevision{}}
+		// Local counts can outlive the lane. Reserve space for the rule ID
+		// and map entry until this customer's next configuration replaces it.
+		for _, rule := range p.rules {
+			if left := limits[id][rule.ID]; left > 0 && left <= maxLocalReports {
+				updated.localWeight += 256
+			}
+		}
 		for destID, credentials := range old.destinations {
 			updated.destinations[destID] = make(map[string]credentialRevision, len(credentials))
 			for key, value := range credentials {
@@ -84,7 +92,7 @@ func advanceHistory(previous map[string]customerRevision, prepared map[string]*p
 	}
 	weight := int64(len(next)) * 512
 	for _, customer := range next {
-		weight += int64(len(customer.destinations)) * 512
+		weight += customer.localWeight + int64(len(customer.destinations))*512
 		for _, bindings := range customer.destinations {
 			weight += int64(len(bindings)) * 512
 		}

@@ -79,8 +79,11 @@ func TestLocalCloseRejectsLateCapture(t *testing.T) {
 	r := &Router{options: Options{MaxRetainedSize: 1024}}
 	var m localMatches
 	i := item{occurrence: 1, localJSON: json.RawMessage(`{"type":"input.block"}`)}
+	c := &preparedCustomer{config: Customer{Revision: 1}, rules: []compiledRule{{Rule: Rule{ID: "one"}}}}
+	m.configure(r, map[string]*preparedCustomer{"alice": c}, map[string]map[string]uint8{"alice": {"one": 3}})
 	m.capture(r, "alice", "one", 1, i)
 	m.close(r)
+	require.Nil(t, m.tests)
 	i.occurrence++
 	m.capture(r, "alice", "one", 1, i)
 	if len(m.keys()) != 0 || r.memory.Load() != 0 || r.capacity.Load() != 0 {
@@ -196,12 +199,23 @@ func TestLocalLimitRefreshWithoutRuleEdit(t *testing.T) {
 	}
 	capture(1)
 	require.Len(t, m.keys(), 1)
+	withLimit := r.historyWeight
 	assign(2, 0)
 	_, err = r.ReloadAll(t.Context(), 2)
 	require.NoError(t, err)
+	require.Less(t, r.historyWeight, withLimit, "disabling should release the per-rule history reservation")
 	require.Empty(t, m.keys(), "disabled test still holds a queued report")
 	capture(2)
 	require.Empty(t, m.keys(), "disabled test accepted another event")
+	withoutLimit := r.historyWeight
+	assign(3, 2)
+	_, err = r.ReloadAll(t.Context(), 3)
+	require.NoError(t, err)
+	require.Equal(t, withLimit, r.historyWeight)
+	worker.bundle.Store(&cloudConfiguration{Manifest: Manifest{Generation: 4}, LocalTests: map[string]map[string]uint8{}})
+	_, err = r.ReloadAll(t.Context(), 4)
+	require.NoError(t, err)
+	require.Greater(t, r.historyWeight, withoutLimit, "retired limits still occupy revision history")
 }
 
 func TestLateLocalResponseAfterReassignment(t *testing.T) {
@@ -386,4 +400,26 @@ func TestLocalLegacyReceiptCannotSpendNewLimit(t *testing.T) {
 		require.Empty(t, m.keys())
 		require.Zero(t, r.memory.Load())
 	}
+}
+
+func TestLocalReassignmentHonorsLowerServerLimit(t *testing.T) {
+	var m localMatches
+	r := &Router{options: Options{MaxRetainedSize: 4096}}
+	key := localKey{"alice", "blocks"}
+	c := &preparedCustomer{config: Customer{Revision: 1}, rules: []compiledRule{{Rule: Rule{ID: key.rule}}}}
+	assign := func(left uint8) {
+		m.configure(r, map[string]*preparedCustomer{key.account: c}, map[string]map[string]uint8{key.account: {key.rule: left}})
+	}
+	assign(3)
+	m.retire(r, key.account, &appliedCustomer{})
+	// Another worker accepted two reports during the handoff.
+	assign(1)
+	m.capture(r, key.account, key.rule, 1, item{occurrence: 1, localJSON: json.RawMessage("{}")})
+	sent := m.pop(key, nil)
+	require.Equal(t, uint64(1), sent.Occurrence)
+	r.releaseMemory(int64(cap(sent.Event)))
+	m.received(r, key, sent.Revision, false)
+	m.capture(r, key.account, key.rule, 1, item{occurrence: 2, localJSON: json.RawMessage("{}")})
+	require.Empty(t, m.keys())
+	require.Zero(t, r.memory.Load())
 }
