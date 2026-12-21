@@ -23,7 +23,7 @@ It uses the returned worker ID and bearer token for `POST heartbeat`, `GET confi
 Workers advertise `X-Adder-Local-Tests: 1` at registration. A server can include
 `"local_tests":{"alice":{"blocks":2}}` in the configuration to request two more
 Local reports for Alice's blocks filter. Counts range from one to three.
-An empty map disables all tests. Servers that omit the field retain legacy
+An empty map or explicit `null` disables all tests. Servers that omit the field retain legacy
 reporting until the first explicit limits on that lease.
 
 Successful responses count toward the limit. HTTP 410 ends a limited test early.

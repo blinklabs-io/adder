@@ -580,3 +580,21 @@ func TestCloudResponseLimitsAndConflicts(t *testing.T) {
 		}
 	}
 }
+
+func TestCloudLocalTestLimitsOnWire(t *testing.T) {
+	for _, tc := range []struct {
+		body   string
+		legacy bool
+		left   uint8
+	}{
+		{`{"network":"preview"}`, true, 0},
+		{`{"network":"preview","local_tests":null}`, false, 0},
+		{`{"network":"preview","local_tests":{}}`, false, 0},
+		{`{"network":"preview","local_tests":{"alice":{"blocks":2}}}`, false, 2},
+	} {
+		var cfg cloudConfiguration
+		require.NoError(t, decodeCloudAssignment([]byte(tc.body), &cfg, "preview"))
+		require.Equal(t, tc.legacy, cfg.LocalTests == nil, tc.body)
+		require.Equal(t, tc.left, cfg.LocalTests["alice"]["blocks"], tc.body)
+	}
+}
