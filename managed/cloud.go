@@ -132,9 +132,9 @@ func (c cloudClient) request(ctx context.Context, method, path, token string, bo
 	req.Header.Set("Authorization", "Bearer "+token)
 	if path == "register" {
 		req.Header.Set("X-Adder-Local-Tests", "1")
-	}
-	if path == "register" && c.shai {
-		req.Header.Set("X-Adder-Shai", "1")
+		if c.shai {
+			req.Header.Set("X-Adder-Shai", "1")
+		}
 	}
 	if strings.HasSuffix(path, "/configuration") {
 		req.Header.Set("X-Adder-Filter-Names", "1")

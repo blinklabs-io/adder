@@ -167,6 +167,9 @@ func startTransferWorker(t *testing.T, c Customer, sink *httptest.Server) (*Rout
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/worker/v1/register":
+			if r.Header.Get("X-Adder-Local-Tests") != "1" {
+				t.Error("missing Local test capability")
+			}
 			w.Header().Set("X-Adder-Local-Matches", "1")
 			_ = json.NewEncoder(w).Encode(cloudLeaseResponse{Network: "preview", ID: id, Token: "assigned", Generation: 1, LeaseMS: 20000})
 		case base + "/configuration":
