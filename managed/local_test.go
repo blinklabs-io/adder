@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"testing"
@@ -331,15 +332,34 @@ func TestLocalLegacyGoneIsDiagnostic(t *testing.T) {
 			diagnostics: make(chan diagnosticEntry, 1),
 		}
 		var m localMatches
+		var requests int
+		c := &preparedCustomer{config: Customer{Revision: 1}, rules: []compiledRule{{Rule: Rule{ID: "blocks"}}}}
 		client := cloudClient{origin: "https://example.test", client: &http.Client{Transport: heartbeatTransport(func(req *http.Request) (*http.Response, error) {
+			requests++
+			if requests == 2 {
+				// The second legacy request is still in flight when limits arrive.
+				m.configure(r, map[string]*preparedCustomer{"alice": c}, map[string]map[string]uint8{"alice": {"blocks": 3}})
+			}
 			return &http.Response{StatusCode: http.StatusGone, Body: io.NopCloser(strings.NewReader(""))}, nil
 		})}}
-		m.capture(r, "alice", "blocks", 1, item{occurrence: 1, localJSON: json.RawMessage("{}")})
 		go m.publish(ctx, r, client, "worker/matches", "fixture")
 		synctest.Wait()
-		time.Sleep(2 * time.Second)
-		synctest.Wait()
-		require.Len(t, r.diagnostics, 1)
+		for n := uint64(1); n <= 4; n++ {
+			m.capture(r, "alice", "blocks", 1, item{occurrence: n, localJSON: json.RawMessage("{}")})
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			if n <= 2 {
+				require.Len(t, r.diagnostics, 1)
+				entry := <-r.diagnostics
+				require.Equal(t, slog.LevelWarn, entry.level)
+				require.Equal(t, "Local match update failed", entry.message)
+				require.Contains(t, entry.attrs, slog.String("error", "worker control request returned HTTP 410"))
+			} else {
+				require.Empty(t, r.diagnostics, "budget exhaustion should be silent")
+			}
+		}
+		require.Equal(t, 3, requests, "only the first budgeted 410 should end the test")
+		require.Zero(t, r.memory.Load())
 	})
 }
 
