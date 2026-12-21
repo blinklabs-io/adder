@@ -224,8 +224,10 @@ func TestLocalReportResponseHandling(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		r := &Router{options: Options{MaxRetainedSize: 4096},
-			cloud: &cloudWorker{ctx: ctx, until: time.Now().Add(time.Minute)}}
+		r := &Router{
+			options: Options{MaxRetainedSize: 4096},
+			cloud:   &cloudWorker{ctx: ctx, until: time.Now().Add(time.Minute)},
+		}
 		var m localMatches
 		c := &preparedCustomer{config: Customer{Revision: 1}, rules: []compiledRule{{Rule: Rule{ID: "blocks"}}}}
 		tests := map[string]map[string]uint8{"alice": {"blocks": 2}}
