@@ -35,6 +35,13 @@ remaining counts with accepted reports so replacement workers resume correctly.
 
 When registration returns `X-Adder-Local-Matches: 1`, Adder also posts the newest match per account and rule to `POST /worker/v1/{id}/matches`. This best-effort path flushes every two seconds, holds up to 256 pending keys and summarizes events over 64 KiB. A full queue or memory budget drops the new preview and increments `local_dropped`. Removing or replacing an assignment discards its queued reports and cancels any active report. Webhooks and heartbeats run independently. Set `--managed-log-dir` explicitly to keep writing the fallback `local-log` file as well.
 
+Oversized Local transactions keep the transaction context and fee in lovelace.
+When resolved inputs identify one sender and the amounts balance, the summary
+shows the amount sent, receipts by address and possible change. A self-transfer
+shows the amount returned. Otherwise it lists output amounts without guessing
+direction. `omittedAddresses` counts details that did not fit. Totals include
+all outputs.
+
 Heartbeats run independently of reloads, every five seconds or halfway through the remaining lease if sooner. The worker discards superseded assignments before switching routes. A failed reload retains the previous configuration. A missed renewal retries while the lease is valid. When the lease expires, the worker stops new attempts, cancels in-flight deliveries and exits. A receiver may already have processed a canceled request, so its outcome is uncertain. A supervisor must restart the worker to register again.
 
 ## Files and publication

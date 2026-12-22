@@ -271,9 +271,18 @@ func localPayload(e event.Event, encoded []byte) json.RawMessage {
 	if len(encoded) <= localLimit {
 		return encoded
 	}
-	summary, err := json.Marshal(map[string]any{
+	fields := map[string]any{
 		"timestamp": e.Timestamp, "type": e.Type, "truncated": true, "original_bytes": len(encoded),
-	})
+	}
+	if e.Type == event.TypeTransaction {
+		ctx, hasContext := e.Context.(event.TransactionContext)
+		tx, hasPayload := e.Payload.(event.TransactionEvent)
+		if hasContext && hasPayload {
+			fields["context"] = ctx
+			fields["payload"] = compactTransaction(ctx.NetworkMagic, tx)
+		}
+	}
+	summary, err := json.Marshal(fields)
 	if err != nil || len(summary) > localLimit {
 		return nil
 	}
