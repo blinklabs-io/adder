@@ -15,6 +15,7 @@
 package cardano
 
 import (
+	"encoding/hex"
 	"math/big"
 	"strings"
 	"testing"
@@ -204,4 +205,37 @@ func TestMetadataLabelFilterEmptyValueDisablesFilter(t *testing.T) {
 	c := metadataLabelPlugin(t, " , ")
 	assert.False(t, c.hasMetadataLabelFilter)
 	assert.True(t, c.filterEvent(txEventWithMetadata(nil)))
+}
+
+// The hand-built fixtures above assume the decoder yields a MetaMap keyed by
+// MetaInt; decoding real auxiliary data in each wire format checks that.
+func TestMetadataLabelFilterMatchesDecodedAuxiliaryData(t *testing.T) {
+	t.Parallel()
+	for name, cborHex := range map[string]string{
+		"shelley metadata map":   "a11902a2626869",
+		"shelley-ma array":       "82a11902a262686980",
+		"alonzo tag 259 map":     "d90103a100a11902a2626869",
+		"max uint64 label (674)": "a21bffffffffffffffff001902a2626869",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			raw, err := hex.DecodeString(cborHex)
+			require.NoError(t, err)
+			aux, err := common.DecodeAuxiliaryDataForEra(
+				raw,
+				common.AuxiliaryDataEraConway,
+			)
+			require.NoError(t, err)
+			md, err := aux.Metadata()
+			require.NoError(t, err)
+			assert.True(
+				t,
+				metadataLabelPlugin(t, "674").filterEvent(txEventWithMetadata(md)),
+			)
+			assert.False(
+				t,
+				metadataLabelPlugin(t, "17").filterEvent(txEventWithMetadata(md)),
+			)
+		})
+	}
 }
