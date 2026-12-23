@@ -84,6 +84,7 @@ Filters use **AND** logic across pipeline stages. Within the Cardano filter, mul
 * **Addresses**: Must be valid Bech32 payment or stake addresses (e.g., `addr1...`, `stake1...`).
 * **Policy IDs**: Must be exactly 28-byte hex-encoded strings (56 characters).
 * **DRep IDs**: Supports Bech32 (`drep1...` or `drep_script1...`) or raw hex hashes. Note that CIP-0129 DRep IDs with header bytes are resolved to their matching ledger hashes automatically.
+* **Metadata labels**: Must be unsigned 64-bit decimal integers (e.g., `674`). Any other value is rejected at startup.
 * **Diagnostics**: Test validity of Bech32 addresses or hex hashes:
   ```bash
   # Check if policy ID is correct length
