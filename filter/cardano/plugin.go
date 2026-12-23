@@ -15,6 +15,8 @@
 package cardano
 
 import (
+	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/blinklabs-io/adder/internal/logging"
@@ -26,7 +28,7 @@ func init() {
 		plugin.PluginEntry{
 			Type:               plugin.PluginTypeFilter,
 			Name:               "cardano",
-			Description:        "filters Cardano blockchain events by address, asset, policy, pool, or DRep",
+			Description:        "filters Cardano blockchain events by address, asset, policy, pool, DRep, or metadata label",
 			NewFromOptionsFunc: newFromOptions,
 			Options: []plugin.PluginOption{
 				{
@@ -63,6 +65,13 @@ func init() {
 					Description:  "specifies DRep ID(s) to filter on (comma-separated, hex or bech32)",
 					DefaultValue: "",
 					CustomFlag:   "drep",
+				},
+				{
+					Name:         "metadata-label",
+					Type:         plugin.PluginOptionTypeString,
+					Description:  "specifies transaction metadata label(s) to filter on (comma-separated unsigned integers)",
+					DefaultValue: "",
+					CustomFlag:   "metadata-label",
 				},
 			},
 		},
@@ -110,6 +119,22 @@ func newFromOptions(values plugin.Options) (plugin.ManagedPlugin, error) {
 			pluginOptions,
 			WithDRepIds(drepIds),
 		)
+	}
+	if rawLabels := plugin.SplitAndTrim(
+		values.String("metadata-label"),
+	); len(rawLabels) > 0 {
+		labels := make([]uint64, 0, len(rawLabels))
+		for _, raw := range rawLabels {
+			label, err := strconv.ParseUint(raw, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf(
+					"invalid metadata label %q: must be an unsigned integer",
+					raw,
+				)
+			}
+			labels = append(labels, label)
+		}
+		pluginOptions = append(pluginOptions, WithMetadataLabels(labels))
 	}
 	p := New(pluginOptions...)
 	return p, nil
