@@ -48,22 +48,26 @@ func Node(t *testing.T) string {
 				defer raw.Close()
 				stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
 				defer stop()
+				chainSyncConfig, err := chainsync.NewConfig(
+					chainsync.WithFindIntersectFunc(func(
+						chainsync.CallbackContext, []common.Point,
+					) (common.Point, chainsync.Tip, error) {
+						return common.Point{}, chainsync.Tip{}, nil
+					}),
+					chainsync.WithRequestNextFunc(
+						func(c chainsync.CallbackContext) error {
+							return c.Server.AwaitReply()
+						},
+					),
+				)
+				if err != nil {
+					return
+				}
 				conn, err := ouroboros.New(
 					ouroboros.WithConnection(raw),
 					ouroboros.WithServer(true),
 					ouroboros.WithNetworkMagic(42),
-					ouroboros.WithChainSyncConfig(chainsync.NewConfig(
-						chainsync.WithFindIntersectFunc(func(
-							chainsync.CallbackContext, []common.Point,
-						) (common.Point, chainsync.Tip, error) {
-							return common.Point{}, chainsync.Tip{}, nil
-						}),
-						chainsync.WithRequestNextFunc(
-							func(c chainsync.CallbackContext) error {
-								return c.Server.AwaitReply()
-							},
-						),
-					)),
+					ouroboros.WithChainSyncConfig(chainSyncConfig),
 					ouroboros.WithLocalTxMonitorConfig(localtxmonitor.NewConfig(
 						localtxmonitor.WithGetMempoolFunc(func(
 							localtxmonitor.CallbackContext,
