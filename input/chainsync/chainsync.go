@@ -332,22 +332,24 @@ func (c *ChainSync) setupConnection(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	chainSyncConfig, err := ochainsync.NewConfig(
+		ochainsync.WithRollForwardFunc(c.handleRollForward),
+		ochainsync.WithRollBackwardFunc(c.handleRollBackward),
+		// Enable pipelining of RequestNext messages to speed up chainsync
+		ochainsync.WithPipelineLimit(50),
+		// Recv queue must exceed pipeline limit to avoid "message queue
+		// limit exceeded" errors during rapid catch-up sync
+		ochainsync.WithRecvQueueSize(100),
+	)
+	if err != nil {
+		return err
+	}
 	// Create connection
 	conn, err := nodeconn.Dial(ctx, c.dialFamily, c.dialAddress,
 		ouroboros.WithNetworkMagic(c.networkMagic),
 		ouroboros.WithNodeToNode(useNtn),
 		ouroboros.WithKeepAlive(true),
-		ouroboros.WithChainSyncConfig(
-			ochainsync.NewConfig(
-				ochainsync.WithRollForwardFunc(c.handleRollForward),
-				ochainsync.WithRollBackwardFunc(c.handleRollBackward),
-				// Enable pipelining of RequestNext messages to speed up chainsync
-				ochainsync.WithPipelineLimit(50),
-				// Recv queue must exceed pipeline limit to avoid "message queue
-				// limit exceeded" errors during rapid catch-up sync
-				ochainsync.WithRecvQueueSize(100),
-			),
-		),
+		ouroboros.WithChainSyncConfig(chainSyncConfig),
 		ouroboros.WithBlockFetchConfig(blockFetchConfig),
 	)
 	if err != nil {
