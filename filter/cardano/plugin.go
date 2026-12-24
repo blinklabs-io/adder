@@ -120,11 +120,16 @@ func newFromOptions(values plugin.Options) (plugin.ManagedPlugin, error) {
 			WithDRepIds(drepIds),
 		)
 	}
-	if rawLabels := plugin.SplitAndTrim(
-		values.String("metadata-label"),
-	); len(rawLabels) > 0 {
-		labels := make([]uint64, 0, len(rawLabels))
-		for _, raw := range rawLabels {
+	// A blank value leaves the filter unset. A nonblank value must be a list of
+	// labels with no empty elements, so a stray separator is an error rather
+	// than a silently disabled filter.
+	if rawLabels := values.String("metadata-label"); strings.TrimSpace(
+		rawLabels,
+	) != "" {
+		parts := strings.Split(rawLabels, ",")
+		labels := make([]uint64, 0, len(parts))
+		for _, raw := range parts {
+			raw = strings.TrimSpace(raw)
 			label, err := strconv.ParseUint(raw, 10, 64)
 			if err != nil {
 				return nil, fmt.Errorf(

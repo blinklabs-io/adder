@@ -537,7 +537,8 @@ does not widen which blocks are emitted.
 `input.transaction` event only when the transaction metadata contains at least
 one of the listed labels. Transactions without metadata are dropped while the
 filter is set. Other event types are unaffected. Values that are not unsigned
-64-bit integers are rejected at startup.
+64-bit integers, including empty list elements such as a trailing comma, are
+rejected at startup. A blank value leaves the filter unset.
 
 ```bash
 adder --filter-type input.transaction --filter-metadata-label 17,674

@@ -186,6 +186,11 @@ func TestMetadataLabelFilterRejectsInvalidLabels(t *testing.T) {
 		"1.5",
 		"18446744073709551616",
 		"0x11",
+		",",
+		" , ",
+		"17,",
+		",17",
+		"17,,18",
 	} {
 		t.Run(raw, func(t *testing.T) {
 			t.Parallel()
@@ -200,11 +205,13 @@ func TestMetadataLabelFilterRejectsInvalidLabels(t *testing.T) {
 	}
 }
 
-func TestMetadataLabelFilterEmptyValueDisablesFilter(t *testing.T) {
+func TestMetadataLabelFilterBlankValueDisablesFilter(t *testing.T) {
 	t.Parallel()
-	c := metadataLabelPlugin(t, " , ")
-	assert.False(t, c.hasMetadataLabelFilter)
-	assert.True(t, c.filterEvent(txEventWithMetadata(nil)))
+	for _, raw := range []string{"", "   "} {
+		c := metadataLabelPlugin(t, raw)
+		assert.False(t, c.hasMetadataLabelFilter)
+		assert.True(t, c.filterEvent(txEventWithMetadata(nil)))
+	}
 }
 
 // The hand-built fixtures above assume the decoder yields a MetaMap keyed by
