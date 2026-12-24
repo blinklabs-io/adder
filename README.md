@@ -487,6 +487,7 @@ $ ./adder --help
       --filter-address string   specifies address(es) to filter on (comma-separated)
       --filter-asset string     specifies asset fingerprint(s) to filter on (comma-separated)
       --filter-drep string      specifies DRep ID(s) to filter on (comma-separated, hex or bech32)
+      --filter-metadata-label string   specifies transaction metadata label(s) to filter on (comma-separated unsigned integers)
       --filter-policy string    specifies asset policy ID(s) to filter on (comma-separated)
       --filter-pool string      specifies Pool ID(s) to filter on (comma-separated)
       --filter-type string      specifies event type to filter on
@@ -503,6 +504,7 @@ The following filters are available:
 | `--filter-asset`   | Asset fingerprint (asset1…) | `input.transaction`                             |
 | `--filter-pool`    | Stake pool (SPO) ID         | `input.block`, `input.transaction`, `input.governance` |
 | `--filter-drep`    | DRep ID (hex or bech32)     | `input.transaction`, `input.governance`         |
+| `--filter-metadata-label` | Transaction metadata label (unsigned integer) | `input.transaction` |
 
 An event type that a given filter does not apply to is passed through
 unaffected by that filter. For example, an `input.block` event is never
@@ -529,6 +531,19 @@ Note that `input.block` events are matched on the pool alone, because
 `--filter-drep` does not apply to block events. Setting both flags therefore
 does not widen which blocks are emitted.
 
+### Filtering by metadata label
+
+`--filter-metadata-label` takes comma-separated unsigned integers and passes an
+`input.transaction` event only when the transaction metadata contains at least
+one of the listed labels. Transactions without metadata are dropped while the
+filter is set. Other event types are unaffected. Values that are not unsigned
+64-bit integers, including empty list elements such as a trailing comma, are
+rejected at startup. A blank value leaves the filter unset.
+
+```bash
+adder --filter-type input.transaction --filter-metadata-label 17,674
+```
+
 ### Filter flags, environment variables, and config keys
 
 Filter flags use a shortened form that omits the plugin name, but the
@@ -543,6 +558,7 @@ an environment variable (for example `FILTER_ADDRESS`) has no effect:
 | `--filter-policy`  | `FILTER_CARDANO_POLICY`  | `plugins.filter.cardano.policy`  |
 | `--filter-pool`    | `FILTER_CARDANO_POOL`    | `plugins.filter.cardano.pool`    |
 | `--filter-drep`    | `FILTER_CARDANO_DREP`    | `plugins.filter.cardano.drep`    |
+| `--filter-metadata-label` | `FILTER_CARDANO_METADATA_LABEL` | `plugins.filter.cardano.metadata-label` |
 | `--filter-type`    | `FILTER_EVENT_TYPE`      | `plugins.filter.event.type`      |
 
 The `--filter-type` option belongs to the separate `event` filter plugin, which
@@ -558,6 +574,7 @@ plugins:
       address: addr1qyht4ja0zcn45qvyx477qlyp6j5ftu5ng0prt9608dxp6l2j2c79gy9l76sdg0xwhd7r0c0kna0tycz4y5s6mlenh8pq4jxtdy
       pool: pool1z5uqdk7dzdxaae5633fqfcu2eqzy3a3rgtuvy087fdld7yws0xt
       drep: drep1p4h4ea7y70ede2wy7x3t83x4umm63wwq68308f94cmt7szexmnr
+      metadata-label: 17,674
 
     event:
       type: input.governance

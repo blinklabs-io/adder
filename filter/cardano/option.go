@@ -208,3 +208,20 @@ func WithDRepIds(drepIds []string) CardanoOptionFunc {
 		}
 	}
 }
+
+// WithMetadataLabels restricts transactions to those whose metadata contains
+// at least one of the given labels.
+func WithMetadataLabels(labels []uint64) CardanoOptionFunc {
+	return func(c *Cardano) {
+		if len(labels) == 0 {
+			return
+		}
+		if c.metadataLabels == nil {
+			c.metadataLabels = make(map[uint64]struct{}, len(labels))
+		}
+		for _, label := range labels {
+			c.metadataLabels[label] = struct{}{}
+		}
+		c.hasMetadataLabelFilter = true
+	}
+}

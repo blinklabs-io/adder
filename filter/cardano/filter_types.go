@@ -16,17 +16,19 @@ package cardano
 
 // filterSet holds all pre-computed filters for O(1) lookups
 type filterSet struct {
-	addresses *addressFilter
-	pools     *poolFilter
-	policies  *policyFilter
-	assets    *assetFilter
-	dreps     *drepFilter
+	addresses      *addressFilter
+	pools          *poolFilter
+	policies       *policyFilter
+	assets         *assetFilter
+	dreps          *drepFilter
+	metadataLabels map[uint64]struct{}
 
-	hasAddressFilter bool
-	hasPoolFilter    bool
-	hasPolicyFilter  bool
-	hasAssetFilter   bool
-	hasDRepFilter    bool
+	hasAddressFilter       bool
+	hasPoolFilter          bool
+	hasPolicyFilter        bool
+	hasAssetFilter         bool
+	hasDRepFilter          bool
+	hasMetadataLabelFilter bool
 }
 
 // addressFilter holds pre-computed address data for O(1) lookups
