@@ -26,6 +26,7 @@ type Config struct {
 	Username string
 	Password string
 	TLS      bool
+	Replay   *ReplayConfig
 }
 
 // Input delivers each batch in fetch order and commits only after processing.
@@ -33,6 +34,7 @@ type Input struct {
 	plugin.Base
 	cfg    Config
 	handle plugin.DeliveryHandler
+	worker *replayWorker
 }
 
 // New validates configuration without starting a consumer.
@@ -42,6 +44,13 @@ func New(cfg Config) (*Input, error) {
 	}
 	if strings.TrimSpace(cfg.Group) == "" {
 		return nil, errors.New("a Kafka consumer group is required")
+	}
+	if cfg.Replay != nil {
+		r := *cfg.Replay
+		if err := r.validate(); err != nil {
+			return nil, err
+		}
+		cfg.Replay = &r
 	}
 	cfg.Brokers = slices.Clone(cfg.Brokers)
 	return &Input{cfg: cfg}, nil
@@ -56,11 +65,22 @@ func (i *Input) SetDeliveryHandler(handle plugin.DeliveryHandler) { i.handle = h
 
 // StartContext opens a client and begins group consumption.
 func (i *Input) StartContext(ctx context.Context) error {
-	return i.StartRun(ctx, plugin.BaseConfig{}, i.start, plugin.ShutdownHooks{})
+	return i.StartRun(ctx, plugin.BaseConfig{}, i.start, i.hooks())
 }
 
 // Stop cancels pending work, leaves the consumer group and joins the reader.
-func (i *Input) Stop() error { return i.Shutdown(plugin.ShutdownHooks{}) }
+func (i *Input) Stop() error { return i.Shutdown(i.hooks()) }
+
+func (i *Input) hooks() plugin.ShutdownHooks {
+	return plugin.ShutdownHooks{AfterWait: func() error {
+		if i.worker == nil {
+			return nil
+		}
+		w := i.worker
+		i.worker = nil
+		return w.close()
+	}}
+}
 
 func (i *Input) start(ctx context.Context) error {
 	if i.handle == nil {
@@ -73,10 +93,19 @@ func (i *Input) start(ctx context.Context) error {
 	opts := kafkaconfig.Options(cfg.Brokers, cfg.Username, cfg.Password, cfg.TLS)
 	opts = append(opts,
 		kgo.WithContext(clientCtx),
-		kgo.ConsumerGroup(cfg.Group), kgo.ConsumeTopics(cfg.Topic),
+		kgo.ConsumerGroup(cfg.Group),
 		kgo.DisableAutoCommit(), kgo.BlockRebalanceOnPoll(),
 		kgo.ConsumeStartOffset(kgo.NewOffset().AtStart()), kgo.ConsumeResetOffset(kgo.NoResetOffset()),
 	)
+	if cfg.Replay != nil {
+		worker, err := openReplay(cfg)
+		if err != nil {
+			stopClient()
+			return err
+		}
+		i.worker = worker
+		opts = append(opts, kgo.AdjustFetchOffsetsFn(i.replayOffset))
+	}
 	client, err := kgo.NewClient(opts...)
 	if err != nil {
 		stopClient()
@@ -89,6 +118,16 @@ func (i *Input) start(ctx context.Context) error {
 		client.Close()
 		return fmt.Errorf("connect Kafka consumer: %w", err)
 	}
+	if i.worker != nil {
+		if err := i.worker.checkTopic(check, client, cfg.Topic); err != nil {
+			stopClient()
+			client.Close()
+			return err
+		}
+	}
+	// Subscribing initiates a group join immediately. A failed startup
+	// must never leave a member holding the partition until session expiry.
+	client.AddConsumeTopics(cfg.Topic)
 	i.Go(func() {
 		if err := i.consume(ctx, client); err != nil && ctx.Err() == nil {
 			i.Fail(err)
@@ -108,8 +147,13 @@ func (i *Input) start(ctx context.Context) error {
 }
 
 func (i *Input) consume(ctx context.Context, client *kgo.Client) error {
+	limit := 64
+	if i.worker != nil {
+		// Keep the durable checkpoint at most one operation ahead of Kafka.
+		limit = 1
+	}
 	for ctx.Err() == nil {
-		fetches := client.PollRecords(ctx, 64)
+		fetches := client.PollRecords(ctx, limit)
 		if err := fetches.Err(); err != nil {
 			return fmt.Errorf("fetch Kafka events: %w", err)
 		}
@@ -138,6 +182,9 @@ func (i *Input) consume(ctx context.Context, client *kgo.Client) error {
 }
 
 func (i *Input) process(ctx context.Context, r *kgo.Record) error {
+	if i.worker != nil {
+		return i.worker.process(ctx, r, i.handle)
+	}
 	evt, err := event.DecodePublished(r.Value)
 	if err != nil {
 		return fmt.Errorf("decode published event: %w", err)

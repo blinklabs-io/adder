@@ -84,3 +84,10 @@ For Go applications, construct `input/kafka.New` with a `Config` and call
 `SetDeliveryHandler(dispatcher.Handle)` before `StartContext`. Check
 `Failed` and `Failure`, then call `Stop` to join the reader. In a pipeline,
 use a [confirming output](subscriptions.md#sources-that-require-acknowledgement).
+
+## Recorded ChainSync operations
+
+For node-free replay, use a [ChainSync recording](chain-recording.md#replay-and-follow-with-kafka)
+on a dedicated single-partition topic. Setting both `recording-id` and
+`state-path` switches the input to the versioned binary format. In this
+mode the worker checkpoints and commits one operation at a time.

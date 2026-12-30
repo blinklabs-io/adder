@@ -23,8 +23,10 @@ import (
 // exerciseRecorder loses the reply to an accepted block. The second peer
 // accepts only that block's point, so querying the current tip again or
 // falling back to any other intersection fails the handshake script.
-func exerciseRecorder(t *testing.T, publisher func() (func(context.Context, []byte) error, func())) {
+// Return all live events emitted after the recorder restarts.
+func exerciseRecorder(t *testing.T, publisher func() (func(context.Context, []byte) error, func())) []event.Event {
 	t.Helper()
+	var live []event.Event
 	path := filepath.Join(t.TempDir(), "record.sqlite")
 	blockType, block := recordingBlock(t)
 	start := ochainsync.Tip{Point: ocommon.NewPoint(block.SlotNumber()-1, block.PrevHash().Bytes())}
@@ -53,7 +55,13 @@ func exerciseRecorder(t *testing.T, publisher func() (func(context.Context, []by
 				return nil
 			})
 			require.NoError(t, err)
-			c := New(WithRecorder(rec), WithNetworkMagic(mock.MockNetworkMagic), WithIntersectTip(true))
+			delivered := make(chan struct{})
+			c := New(WithRecorder(rec), WithNetworkMagic(mock.MockNetworkMagic), WithIntersectTip(true),
+				WithStatusUpdateFunc(func(status ChainSyncStatus) {
+					if status.BlockNumber == next.BlockNumber {
+						close(delivered)
+					}
+				}))
 			plugintest.StartBase(t, &c.Base, chainSyncBaseConfig())
 			defer func() { require.NoError(t, c.Stop()) }()
 			steps := []mock.ConversationEntry{mock.ConversationEntryHandshakeRequestGeneric, mock.ConversationEntryHandshakeNtCResponse}
@@ -92,18 +100,25 @@ func exerciseRecorder(t *testing.T, publisher func() (func(context.Context, []by
 				}
 				return
 			}
-			for _, typ := range []string{event.TypeRollback, event.TypeBlock, event.TypeTransaction} {
-				select {
-				case evt := <-c.OutputChan():
-					require.Equal(t, typ, evt.Type)
-				case <-c.Failed():
-					t.Fatalf("recording failed after restart: %v", c.Failure())
-				case <-timeout:
-					t.Fatalf("missing %s after restart", typ)
+			select {
+			case <-delivered:
+				// Status advances only after the entire event batch is emitted.
+				out := c.OutputChan()
+				for range len(out) {
+					live = append(live, <-out)
 				}
+			case <-c.Failed():
+				t.Fatalf("recording failed after restart: %v", c.Failure())
+			case <-timeout:
+				t.Fatal("missing block after restart")
 			}
 		}()
 	}
+	require.GreaterOrEqual(t, len(live), 3)
+	require.Equal(t, event.TypeRollback, live[0].Type)
+	require.Equal(t, event.TypeBlock, live[1].Type)
+	require.Equal(t, event.TypeTransaction, live[2].Type)
+	return live
 }
 
 func checkRecording(t *testing.T, raw [][]byte) {
