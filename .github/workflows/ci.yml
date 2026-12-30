@@ -49,7 +49,7 @@ jobs:
   publish:
     needs: [go-test]
     if: github.event_name == 'push'
-    uses: blinklabs-io/shared-actions/.github/workflows/reuseable-publish-desktop.yml@a9b733b6fa031ab612bcc7de128e976dddfd37cf
+    uses: blinklabs-io/shared-actions/.github/workflows/reuseable-publish-desktop.yml@91e96f8fdf3b0169447dc180a155d15bcc79d0f8
     permissions:
       attestations: write
       contents: write
