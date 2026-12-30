@@ -1,0 +1,48 @@
+# Subscribing to events in Go
+
+A host that already has an `event.Event` can use `subscription` directly.
+Construct the dispatcher once and call `Dispatch` for each occurrence.
+Handlers receive immutable events. They may run concurrently across
+subscriptions and run in submission order within one subscription.
+
+```go
+tx, err := eventfilter.Compile([]string{event.TypeTransaction})
+if err != nil {
+    return err
+}
+d, err := subscription.New(
+    subscription.Subscription{Name: "reports", Handler: report},
+    subscription.Subscription{
+        Name: "alerts", Rules: subscription.Rules{tx},
+        Handler: alert, Capacity: 64, Optional: true, DropNewest: true,
+    },
+)
+if err != nil {
+    return err
+}
+```
+
+Here `eventfilter` is `github.com/blinklabs-io/adder/filter/event`.
+A handler has the signature of `embedded.ContextCallbackFunc`. Use
+`subscription.Filter(matcher, handler)` for a single reusable callback.
+Nested wrappers require every predicate. A subscription's rules are
+alternatives. An event matching two rules reaches the same subscription
+once. Submitting the same block after a rollback creates a fresh occurrence.
+
+`Dispatch(ctx, evt)` returns a receipt after queue admission. A canceled
+submission can return a partial receipt. Each delivery's `Wait` reports the
+callback result or a drop. `receipt.Wait(ctx)` waits for the required
+callbacks. `d.Handle(ctx, evt)` combines admission and that wait. A wait
+interrupted while processing is uncertain returns `ErrUnknown`. Do not
+acknowledge uncertain work. A verified miss completes immediately.
+
+Full queues apply backpressure to the shared sender unless the subscription
+is optional and enables `DropNewest`. Check `d.Dropped()` for rejected
+matches. An optional handler failure is available on its delivery.
+Keep the submission context alive until callbacks should stop.
+
+At shutdown, call `d.Shutdown(ctx)` with a deadline before canceling
+the context used for submissions. The dispatcher stops admission and drains
+accepted work. On timeout, inspect `DrainError.Unfinished`. Go cannot stop
+a callback that ignores cancellation. Release such callbacks before reusing
+their resources. The host retains ownership of its event source.
