@@ -22,10 +22,13 @@ type Matcher interface {
 // Filter wraps a callback with a predicate. Nest wrappers to require all
 // predicates. A miss is successful and never invokes the callback.
 func Filter(m Matcher, next embedded.ContextCallbackFunc) embedded.ContextCallbackFunc {
-	invalid := nilMatcher(m) || next == nil
+	err := (Rules{m}).Validate()
 	return func(ctx context.Context, e event.Event) error {
-		if invalid {
-			return errors.New("filter requires a matcher and a callback")
+		if err != nil {
+			return err
+		}
+		if next == nil {
+			return errors.New("filter requires a callback")
 		}
 		if !m.Match(e) {
 			return nil
@@ -37,13 +40,42 @@ func Filter(m Matcher, next embedded.ContextCallbackFunc) embedded.ContextCallba
 // Rules selects events matching at least one predicate. Empty rules match all.
 type Rules []Matcher
 
-// Validate rejects a missing predicate, including an uninitialized typed
-// matcher. A configuration error must never count as a verified miss.
+// Validate checks every rule, including nested alternatives. Empty Rules
+// match all. A missing predicate must never count as a verified miss.
 func (r Rules) Validate() error {
-	for _, m := range r {
-		if nilMatcher(m) {
-			return errors.New("nil matcher")
+	return r.validate(make(map[*Matcher]bool))
+}
+
+// Slices can contain themselves. Remember each composite entry while walking
+// it, then mark it complete so shared subtrees only need validation once.
+func (r Rules) validate(visited map[*Matcher]bool) error {
+	for i, m := range r {
+		var children Rules
+		switch v := m.(type) {
+		case Rules:
+			children = v
+		case *Rules:
+			if v == nil {
+				return errors.New("nil matcher")
+			}
+			children = *v
+		default:
+			if nilMatcher(m) {
+				return errors.New("nil matcher")
+			}
+			continue
 		}
+		if done, seen := visited[&r[i]]; seen {
+			if !done {
+				return errors.New("cyclic subscription rules")
+			}
+			continue
+		}
+		visited[&r[i]] = false
+		if err := children.validate(visited); err != nil {
+			return err
+		}
+		visited[&r[i]] = true
 	}
 	return nil
 }
