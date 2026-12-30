@@ -46,3 +46,41 @@ an output error. The package test uses franz-go's [in-process Kafka protocol bro
 to inspect the produce request, topic ID, key, JSON value, and `acks=-1`.
 
 See [two independent applications](broker-consumers.md) for a shared transaction and rollback feed.
+
+## Consuming published events
+
+For an independent worker, configure a Kafka input with its own consumer
+group. The producer must select `transactions,rollbacks` for this JSON feed.
+
+```yaml
+input: kafka
+plugins:
+  input:
+    kafka:
+      brokers: 127.0.0.1:9092
+      topic: adder.live
+      group: reports
+outputs:
+  - name: audit
+    plugin: log
+    options: {format: json, path: reports.jsonl}
+    filters:
+      - type: input.transaction
+      - type: input.rollback
+```
+
+Use `tls`, `username` and `password` as on the output. A group with no
+prior offsets starts at the earliest retained record. An expired committed
+offset, malformed record, unsupported event type or handler failure stops
+consumption. Inspect the reported partition and offset before restarting.
+
+The input disables auto-commit. It processes up to 64 records in fetch
+order and commits the next offsets synchronously after the batch succeeds.
+A verified non-match needs no delivery. A failed batch may be redelivered,
+including earlier successful work. Make handlers idempotent and bound their
+runtime so the consumer can rejoin the group during a rebalance.
+
+For Go applications, construct `input/kafka.New` with a `Config` and call
+`SetDeliveryHandler(dispatcher.Handle)` before `StartContext`. Check
+`Failed` and `Failure`, then call `Stop` to join the reader. In a pipeline,
+use a [confirming output](subscriptions.md#sources-that-require-acknowledgement).
