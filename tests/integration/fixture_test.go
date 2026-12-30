@@ -20,6 +20,7 @@ import (
 type fixture struct {
 	syncconnect.UnimplementedSyncServiceHandler
 	release          chan struct{}
+	transactions     []*cardanopb.Tx
 	disconnectFirst  chan struct{}
 	reconnectRelease chan struct{}
 	fail             bool
@@ -76,6 +77,9 @@ func (f *fixture) FollowTip(
 				}},
 			}}},
 		}},
+	}
+	if f.transactions != nil {
+		block.GetCardano().Body.Tx = f.transactions
 	}
 	for _, response := range []*syncpb.FollowTipResponse{
 		{Action: &syncpb.FollowTipResponse_Apply{Apply: block}},

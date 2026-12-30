@@ -52,7 +52,13 @@ Adder is built around a concurrent **Pipeline-Plugin** architecture. Data flows 
 into the first filter; each filter feeds the next. Without filters, inputs feed
 the terminal output loop directly. See [pipeline.go](../pipeline/pipeline.go).
 
-By default, the `adder` CLI uses a narrower subset of that capability:
+The Go API also accepts `AddFilteredOutput(sink, matcher...)`. Rules run
+after any shared filters and before each output queue. A match on any rule
+sends one copy to that output. The observer still receives the shared
+stream. A full destination can slow the sender. For applications supplying
+their own events, see [Go subscriptions](subscriptions.md).
+
+In the legacy single-output configuration, the CLI uses a narrower subset of that capability:
 
 - **Exactly one input**: the plugin named by `--input` / `INPUT` (`chainsync`, `mempool`, or `utxorpc`).
 - **Every registered filter**: `cardano` then `event`, in registration order.
@@ -64,6 +70,40 @@ multi-input / multi-output form, including pipelines with no output or observer.
 With no consumers the terminal loop drains and discards events. The application
 uses one network per process; input network selection does not replace the
 shared genesis configuration used for epoch calculations.
+
+### Named standalone outputs
+
+Use `outputs` to give each instance its own plugin options and compiled
+filters. This example runs two copies of the log plugin from one source.
+
+```yaml
+input: chainsync
+outputs:
+  - name: wallet
+    plugin: log
+    options: {format: json, path: wallet.jsonl}
+    filters:
+      - type: input.transaction
+        addresses: [addr_test1wq5yehcpw4e3r32rltrww40e6ezdckr9v9l0ehptsxeynlg630pts]
+      - type: input.rollback
+  - name: reporting
+    plugin: log
+    options: {format: json, path: reports.jsonl}
+    filters:
+      - type: input.transaction
+      - type: input.rollback
+```
+
+Rules are alternatives. A rule selects one canonical type and may include
+`addresses`, `policies`, `asset-fingerprints`, `pool-ids` or `drep-ids`
+compatible with that type. Omit filters for the full feed. Each plugin's
+own event selection still applies. The API observer receives the shared
+feed, including events that none of the named outputs selected.
+
+Use unique names. Configure options inside each instance. Explicit legacy
+`output`, `logging`, global filter or output plugin settings (including
+environment variables and flags) conflict with this mode. Plugins with
+fixed HTTP routes can only register once. Managed mode has its own routing.
 
 ### Optional managed routing
 

@@ -18,11 +18,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/blinklabs-io/adder/event"
 	"github.com/blinklabs-io/adder/plugin"
+	"github.com/blinklabs-io/adder/subscription"
 )
 
 // Pipeline owns the lifecycle and connections of its configured plugins.
@@ -36,6 +38,7 @@ type Pipeline struct {
 	inputs       []plugin.ManagedPlugin
 	filters      []plugin.ManagedPlugin
 	outputs      []plugin.ManagedPlugin
+	outputRules  []subscription.Rules
 	observer     chan<- event.Event // optional observer for API /events
 	observerMu   sync.RWMutex
 	wg           sync.WaitGroup
@@ -78,6 +81,14 @@ func (p *Pipeline) AddFilter(filter plugin.ManagedPlugin) {
 
 // AddOutput appends a sink in blocking broadcast order. Call before Start.
 func (p *Pipeline) AddOutput(output plugin.ManagedPlugin) {
+	p.AddFilteredOutput(output)
+}
+
+// AddFilteredOutput attaches a sink with its own selection after any shared
+// filters. Multiple matching predicates cause just one send per occurrence.
+// Empty rules retain AddOutput's ordered, blocking broadcast semantics.
+func (p *Pipeline) AddFilteredOutput(output plugin.ManagedPlugin, rules ...subscription.Matcher) {
+	p.outputRules = append(p.outputRules, slices.Clone(rules))
 	p.outputs = append(p.outputs, output)
 	if setter, ok := output.(interface {
 		SetDeliveryMetrics(plugin.DeliveryMetricsObserver)
@@ -225,12 +236,12 @@ func (p *Pipeline) StartContext(parent context.Context) error {
 	// Configured consumers and downstream links are ready before producers.
 	// With no consumers, the terminal loop still drains and discards events.
 	// Captured channels belong to this run only.
-	destinations := make([]chan<- event.Event, 0, len(p.outputs))
+	destinations := make([]destination, 0, len(p.outputs))
 	for idx, output := range p.outputs {
 		if err := startPlugin(output, plugin.PluginTypeOutput, idx); err != nil {
 			return rollback(err)
 		}
-		destinations = append(destinations, output.InputChan())
+		destinations = append(destinations, destination{output.InputChan(), p.outputRules[idx]})
 	}
 	p.wg.Add(1)
 	go p.outputChanLoop(destinations)
@@ -338,8 +349,13 @@ func (p *Pipeline) chanCopyLoop(
 	}
 }
 
+type destination struct {
+	input chan<- event.Event
+	rules subscription.Rules
+}
+
 // outputChanLoop drains events even without destinations or an observer.
-func (p *Pipeline) outputChanLoop(destinations []chan<- event.Event) {
+func (p *Pipeline) outputChanLoop(destinations []destination) {
 	defer p.wg.Done()
 	for {
 		select {
@@ -349,10 +365,12 @@ func (p *Pipeline) outputChanLoop(destinations []chan<- event.Event) {
 			if !ok {
 				return
 			}
-			// Send event to all output plugins
 			for _, destination := range destinations {
+				if !destination.rules.Match(evt) {
+					continue
+				}
 				select {
-				case destination <- evt:
+				case destination.input <- evt:
 				case <-p.doneChan:
 					return
 				}

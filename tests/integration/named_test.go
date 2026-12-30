@@ -1,0 +1,57 @@
+// Copyright 2026 Blink Labs Software
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build localintegration && !windows
+
+package integration
+
+import (
+	"bytes"
+	"fmt"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/stretchr/testify/require"
+	cardanopb "github.com/utxorpc/go-codegen/utxorpc/v1beta/cardano"
+)
+
+func TestNamedOutputIntegration(t *testing.T) {
+	f := &fixture{release: make(chan struct{})}
+	var config strings.Builder
+	config.WriteString("outputs:\n")
+	for i, address := range []string{
+		"addr_test1qz2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzer3jcu5d8ps7zex2k2xt3uqxgjqnnj83ws8lhrn648jjxtwq2ytjqp",
+		"addr_test1wq5yehcpw4e3r32rltrww40e6ezdckr9v9l0ehptsxeynlg630pts",
+	} {
+		decoded, err := ledger.NewAddress(address)
+		require.NoError(t, err)
+		raw, err := decoded.Bytes()
+		require.NoError(t, err)
+		f.transactions = append(f.transactions, &cardanopb.Tx{
+			Hash:    bytes.Repeat([]byte{byte(i + 1)}, 32),
+			Outputs: []*cardanopb.TxOutput{{Address: raw, Coin: &cardanopb.BigInt{BigInt: &cardanopb.BigInt_Int{Int: 2000000}}}},
+		})
+		fmt.Fprintf(&config, `  - name: wallet-%d
+    plugin: log
+    options: {path: wallet-%d.log}
+    filters:
+      - type: input.transaction
+        addresses: [%s]
+`, i, i, address)
+	}
+	p := launchAdder(t, f, settings{yaml: config.String()})
+	p.healthy(t)
+	close(f.release)
+	for i := range 2 {
+		p.waitOutput(t, fmt.Sprintf("wallet-%d.log", i), 1)
+	}
+	p.stop(t, syscall.SIGTERM)
+	require.Equal(t, int32(1), f.attempts.Load())
+	for i := range 2 {
+		got := p.read(t, fmt.Sprintf("wallet-%d.log", i))
+		require.Equal(t, 1, strings.Count(got, "\n"))
+		require.Contains(t, got, "tx="+strings.Repeat(fmt.Sprintf("%02x", i+1), 32))
+	}
+}

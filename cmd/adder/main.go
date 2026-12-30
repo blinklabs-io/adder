@@ -135,6 +135,9 @@ func run(cmd *cobra.Command) error {
 	if err != nil {
 		return fmt.Errorf("failed to resolve plugin config: %w", err)
 	}
+	if cfg.Outputs != nil && (cloudAPIOrigin != "" || managedOptions.ConfigDir != "") {
+		return errors.New("named outputs require standalone mode")
+	}
 	if cloudAPIOrigin == "" {
 		if err := validateNotificationInput(resolved, cfg.Input, cfg.Output); err != nil {
 			return err
@@ -187,20 +190,24 @@ func run(cmd *cobra.Command) error {
 	}
 	pipe.AddInput(input)
 
-	// Configure filters
-	for _, filterEntry := range plugin.GetPlugins(plugin.PluginTypeFilter) {
-		filter, err := resolved.New(plugin.PluginTypeFilter, filterEntry.Name)
-		if err != nil {
+	if cfg.Outputs != nil {
+		if err := configureNamedOutputs(pipe, cfg.Outputs, cfg.Input, resolved); err != nil {
 			return err
 		}
-		pipe.AddFilter(filter)
-	}
+	} else {
+		for _, filterEntry := range plugin.GetPlugins(plugin.PluginTypeFilter) {
+			filter, err := resolved.New(plugin.PluginTypeFilter, filterEntry.Name)
+			if err != nil {
+				return err
+			}
+			pipe.AddFilter(filter)
+		}
 
-	if err := configureOutput(pipe, cfg.Output, resolved); err != nil {
-		logger.Error("failed to configure output", "error", err)
-		return err
+		if err := configureOutput(pipe, cfg.Output, resolved); err != nil {
+			logger.Error("failed to configure output", "error", err)
+			return err
+		}
 	}
-
 	// Start debug listener
 	if cfg.Debug.ListenPort > 0 {
 		logger.Info(
@@ -342,12 +349,16 @@ func configureOutput(
 	if err != nil {
 		return err
 	}
+	prepareOutput(pipe, output)
+	pipe.AddOutput(output)
+	return nil
+}
+
+func prepareOutput(pipe *pipeline.Pipeline, output plugin.ManagedPlugin) {
 	if registrar, ok := output.(api.APIRouteRegistrar); ok {
 		registrar.RegisterRoutes()
 	}
 	if statusOutput, ok := output.(interface{ SetStatusProvider(func() bool) }); ok {
 		statusOutput.SetStatusProvider(pipe.IsRunning)
 	}
-	pipe.AddOutput(output)
-	return nil
 }

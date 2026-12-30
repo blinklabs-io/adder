@@ -462,6 +462,8 @@ plugins:
 
 ## Filtering
 
+For independent filters per destination, see [named standalone outputs](docs/architecture.md#named-standalone-outputs) and [Go subscriptions](docs/subscriptions.md).
+
 Adder supports filtering events before they are output using multiple criteria.
 Each filter supports specifying multiple possible values separated by commas.
 When specifying multiple values for a filter, only one of the values specified
