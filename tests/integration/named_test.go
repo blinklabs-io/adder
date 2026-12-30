@@ -17,14 +17,15 @@ import (
 	cardanopb "github.com/utxorpc/go-codegen/utxorpc/v1beta/cardano"
 )
 
-func TestNamedOutputIntegration(t *testing.T) {
+var walletAddresses = []string{
+	"addr_test1qz2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzer3jcu5d8ps7zex2k2xt3uqxgjqnnj83ws8lhrn648jjxtwq2ytjqp",
+	"addr_test1wq5yehcpw4e3r32rltrww40e6ezdckr9v9l0ehptsxeynlg630pts",
+}
+
+func walletFixture(t *testing.T) *fixture {
+	t.Helper()
 	f := &fixture{release: make(chan struct{})}
-	var config strings.Builder
-	config.WriteString("outputs:\n")
-	for i, address := range []string{
-		"addr_test1qz2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzer3jcu5d8ps7zex2k2xt3uqxgjqnnj83ws8lhrn648jjxtwq2ytjqp",
-		"addr_test1wq5yehcpw4e3r32rltrww40e6ezdckr9v9l0ehptsxeynlg630pts",
-	} {
+	for i, address := range walletAddresses {
 		decoded, err := ledger.NewAddress(address)
 		require.NoError(t, err)
 		raw, err := decoded.Bytes()
@@ -33,6 +34,15 @@ func TestNamedOutputIntegration(t *testing.T) {
 			Hash:    bytes.Repeat([]byte{byte(i + 1)}, 32),
 			Outputs: []*cardanopb.TxOutput{{Address: raw, Coin: &cardanopb.BigInt{BigInt: &cardanopb.BigInt_Int{Int: 2000000}}}},
 		})
+	}
+	return f
+}
+
+func TestNamedOutputIntegration(t *testing.T) {
+	f := walletFixture(t)
+	var config strings.Builder
+	config.WriteString("outputs:\n")
+	for i, address := range walletAddresses {
 		fmt.Fprintf(&config, `  - name: wallet-%d
     plugin: log
     options: {path: wallet-%d.log}

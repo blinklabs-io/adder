@@ -21,8 +21,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/utxorpc/go-codegen/utxorpc/v1beta/sync/syncconnect"
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
 )
 
 type process struct {
@@ -36,6 +34,8 @@ type process struct {
 type settings struct {
 	yaml string
 	env  []string
+	// Do not persist broker connection strings in invocation.json.
+	privateEnv []string
 }
 
 func startAdder(t *testing.T, f *fixture, flags ...string) *process {
@@ -52,6 +52,24 @@ func launchAdder(
 	flags ...string,
 ) *process {
 	t.Helper()
+	mux := http.NewServeMux()
+	path, handler := syncconnect.NewSyncServiceHandler(f)
+	mux.Handle(path, handler)
+	server := httptest.NewUnstartedServer(mux)
+	server.Config.Protocols = new(http.Protocols)
+	server.Config.Protocols.SetHTTP1(true)
+	server.Config.Protocols.SetUnencryptedHTTP2(true)
+	server.Start()
+	t.Cleanup(server.Close)
+	args := append([]string{
+		"--input", "utxorpc", "--input-utxorpc-url", server.URL,
+		"--input-utxorpc-network", "mainnet", "--input-utxorpc-auto-reconnect=false",
+	}, flags...)
+	return launchCLI(t, config, args...)
+}
+
+func launchCLI(t *testing.T, config settings, flags ...string) *process {
+	t.Helper()
 	binary := os.Getenv("ADDER_INTEGRATION_BINARY")
 	require.NotEmpty(t, binary, "run scripts/test-integration.sh")
 	artifacts := os.Getenv("ADDER_INTEGRATION_ARTIFACTS")
@@ -62,23 +80,13 @@ func launchAdder(
 	)
 	require.NoError(t, err)
 	t.Logf("artifacts: %s", dir)
-	mux := http.NewServeMux()
-	path, handler := syncconnect.NewSyncServiceHandler(f)
-	mux.Handle(path, handler)
-	server := httptest.NewServer(h2c.NewHandler(mux, &http2.Server{}))
-	t.Cleanup(server.Close)
-
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	address := listener.Addr().String()
 	_, port, err := net.SplitHostPort(address)
 	require.NoError(t, err)
 	require.NoError(t, listener.Close())
-	args := []string{
-		"--input", "utxorpc", "--input-utxorpc-url", server.URL,
-		"--input-utxorpc-network", "mainnet", "--input-utxorpc-auto-reconnect=false",
-		"--api-address", "127.0.0.1", "--api-port", port,
-	}
+	args := []string{"--api-address", "127.0.0.1", "--api-port", port}
 	args = append(args, flags...)
 	if config.yaml != "" {
 		configPath := filepath.Join(dir, "config.yaml")
@@ -100,6 +108,7 @@ func launchAdder(
 		}
 	}
 	p.cmd.Env = append(p.cmd.Env, config.env...)
+	p.cmd.Env = append(p.cmd.Env, config.privateEnv...)
 	invocation, err := json.MarshalIndent(struct {
 		Args []string `json:"args"`
 		Env  []string `json:"env"`
@@ -125,7 +134,7 @@ func launchAdder(
 			_ = p.cmd.Process.Kill()
 			<-p.done
 		}
-		if t.Failed() {
+		if t.Failed() && len(config.privateEnv) == 0 {
 			t.Logf("Adder stderr:\n%s", p.read(t, "stderr.log"))
 		}
 	})
@@ -206,7 +215,7 @@ func (p *process) stop(t *testing.T, signal os.Signal) {
 	require.NoError(t, p.cmd.Process.Signal(signal))
 	select {
 	case <-p.done:
-		require.NoError(t, p.err, "stderr: %s", p.read(t, "stderr.log"))
+		require.NoError(t, p.err)
 	case <-time.After(5 * time.Second):
 		t.Fatal(
 			"Adder did not shut down within five seconds with SSE connected",
