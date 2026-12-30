@@ -112,7 +112,11 @@ func validatePorts(
 		in == nil {
 		return errors.New("required input channel is nil")
 	}
-	if (role == plugin.PluginTypeFilter || role == plugin.PluginTypeInput) &&
+	_, confirmed := component.(plugin.AcknowledgingInput)
+	if role == plugin.PluginTypeInput && confirmed && out != nil {
+		return errors.New("acknowledging input must use only the delivery handler")
+	}
+	if (role == plugin.PluginTypeFilter || (role == plugin.PluginTypeInput && !confirmed)) &&
 		out == nil {
 		return errors.New("required output channel is nil")
 	}

@@ -154,3 +154,18 @@ func (e *EmbeddedOutput) shutdownHooks() plugin.ShutdownHooks {
 }
 
 var _ plugin.ManagedPlugin = (*EmbeddedOutput)(nil)
+
+// DeliveryHandler gives acknowledging inputs the actual callback result.
+// A forwarding channel has no way to report processing by its receiver.
+func (e *EmbeddedOutput) DeliveryHandler() (plugin.DeliveryHandler, error) {
+	if e.forwardChan != nil || e.forwardClosed {
+		return nil, errors.New("channel forwarding cannot confirm delivery")
+	}
+	if e.contextCallbackFunc != nil {
+		return e.contextCallbackFunc, nil
+	}
+	if e.callbackFunc != nil {
+		return func(_ context.Context, evt event.Event) error { return e.callbackFunc(evt) }, nil
+	}
+	return nil, errors.New("confirmation requires a callback")
+}

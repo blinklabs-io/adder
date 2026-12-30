@@ -46,3 +46,22 @@ the context used for submissions. The dispatcher stops admission and drains
 accepted work. On timeout, inspect `DrainError.Unfinished`. Go cannot stop
 a callback that ignores cancellation. Release such callbacks before reusing
 their resources. The host retains ownership of its event source.
+
+## Sources that require acknowledgement
+
+A Go caller can supply `dispatcher.Handle` directly as the delivery handler
+of a broker input. In a pipeline the source implements
+`plugin.AcknowledgingInput`. It takes the place of the usual input channel.
+The pipeline requires one such source and at least one confirming sink.
+Use per-output rules. An asynchronous shared filter cannot report a verified
+miss back to the source.
+
+Outputs implementing `plugin.ConfirmingOutput` provide a synchronous
+handler. The pipeline calls matching handlers in configuration order.
+The embedded output confirms the callback result. The log output confirms
+a successful file or standard output write, without guaranteeing a disk
+flush. A channel, disabled logger or unsupported plugin is rejected before
+startup. An observer is best effort and never counts as a required handler.
+
+If a handler fails after another has succeeded, a retry can repeat the
+earlier handler's side effects. Make these operations idempotent.

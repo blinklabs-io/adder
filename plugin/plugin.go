@@ -44,6 +44,25 @@ type FailureReporter interface {
 	Failure() error
 }
 
+// DeliveryHandler returns nil only after processing an occurrence successfully.
+type DeliveryHandler = func(context.Context, event.Event) error
+
+// AcknowledgingInput sends events to a synchronous handler instead of a
+// channel. Configure before startup. The input must serialize calls, join
+// them before Stop returns and never acknowledge a handler error.
+type AcknowledgingInput interface {
+	ManagedPlugin
+	SetDeliveryHandler(DeliveryHandler)
+}
+
+// ConfirmingOutput supplies a handler for use during an active run. Return
+// an error at configuration time if the instance cannot confirm completion.
+// Channel acceptance alone must never be reported as successful processing.
+type ConfirmingOutput interface {
+	ManagedPlugin
+	DeliveryHandler() (DeliveryHandler, error)
+}
+
 // ManagedPlugin is required by pipelines and registered factories.
 // Plugins own their channels; a pipeline borrows them for one run and exclusively
 // owns the connected instances' lifecycle. Role must be stable, acquire no

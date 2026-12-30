@@ -116,8 +116,7 @@ func (l *LogOutput) start(ctx context.Context) error {
 	return nil
 }
 
-// writeText writes events in a human-readable format to stdout.
-func (l *LogOutput) writeText(evt event.Event) {
+func textLine(evt event.Event) string {
 	ts := evt.Timestamp.Format("2006-01-02 15:04:05")
 
 	var line string
@@ -171,6 +170,11 @@ func (l *LogOutput) writeText(evt event.Event) {
 		)
 	}
 
+	return line
+}
+
+func (l *LogOutput) writeText(evt event.Event) {
+	line := textLine(evt)
 	out := os.Stdout
 	if l.file != nil {
 		out = l.file
@@ -256,3 +260,30 @@ func (l *LogOutput) SetProcessingObserver(observer func()) { l.processed = obser
 
 // SetWriteGuard checks ownership before writing a managed log event. Configure before Start.
 func (l *LogOutput) SetWriteGuard(guard func() bool) { l.canWrite = guard }
+
+// DeliveryHandler confirms a successful write, not fsync. A suppressed or
+// guarded log cannot provide a required write for every selected event.
+func (l *LogOutput) DeliveryHandler() (plugin.DeliveryHandler, error) {
+	if l.level > slog.LevelInfo || l.canWrite != nil || l.processed != nil {
+		return nil, errors.New("log confirmation requires an enabled, unguarded output")
+	}
+	return func(ctx context.Context, evt event.Event) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		out := os.Stdout
+		if l.file != nil {
+			out = l.file
+		}
+		if l.format == FormatJSON {
+			data, err := json.Marshal(evt)
+			if err != nil {
+				return fmt.Errorf("serialize log event: %w", err)
+			}
+			_, err = out.Write(append(data, '\n'))
+			return err
+		}
+		_, err := fmt.Fprintln(out, textLine(evt))
+		return err
+	}, nil
+}

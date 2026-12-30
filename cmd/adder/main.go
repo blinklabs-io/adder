@@ -195,12 +195,18 @@ func run(cmd *cobra.Command) error {
 			return err
 		}
 	} else {
-		for _, filterEntry := range plugin.GetPlugins(plugin.PluginTypeFilter) {
-			filter, err := resolved.New(plugin.PluginTypeFilter, filterEntry.Name)
-			if err != nil {
-				return err
+		if _, confirmed := input.(plugin.AcknowledgingInput); confirmed {
+			if len(cfg.Plugin["filter"]) != 0 || plugin.HasOverrides(plugin.PluginTypeFilter, cmd.Flags()) {
+				return errors.New("broker inputs require named outputs for filtering")
 			}
-			pipe.AddFilter(filter)
+		} else {
+			for _, filterEntry := range plugin.GetPlugins(plugin.PluginTypeFilter) {
+				filter, err := resolved.New(plugin.PluginTypeFilter, filterEntry.Name)
+				if err != nil {
+					return err
+				}
+				pipe.AddFilter(filter)
+			}
 		}
 
 		if err := configureOutput(pipe, cfg.Output, resolved); err != nil {
