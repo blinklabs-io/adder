@@ -211,15 +211,19 @@ For detailed information about the governance schemas, supported actions, and fi
 ### Log output plugin
 
 `log` is the default output plugin. It writes each filtered event as one text
-or JSON line. `--output-log-level` (environment `OUTPUT_LOG_LEVEL`, YAML
-`plugins.output.log.level`) controls both event output and application
-diagnostics. The default is `info`; accepted levels are `debug`, `info`, `warn`,
-and `error`. Event records are INFO-level, so `warn` and `error` consume events
-without writing them. API event delivery continues at every log level.
+or JSON line. In single-output mode, `--output-log-level` (environment
+`OUTPUT_LOG_LEVEL`, YAML `plugins.output.log.level`) controls event output and
+application diagnostics. The default is `info`. Accepted levels are `debug`,
+`info`, `warn` and `error`. Events are logged at INFO, so `warn` and `error`
+consume events without writing them. API delivery continues at every log level.
 Diagnostics go to stderr at their actual severity, including when another
 output plugin is selected.
 
-For errors-only logging:
+With [named outputs](./docs/architecture.md#named-standalone-outputs), use
+the top-level YAML setting `diagnostic_level` for stderr and each log
+instance's `options.level` for its event records. Both default to `info`.
+
+For errors-only logging in single-output mode, run
 
 ```sh
 adder --output-log-level error
@@ -461,6 +465,8 @@ plugins:
 ```
 
 ## Filtering
+
+For independent filters per destination, see [named standalone outputs](docs/architecture.md#named-standalone-outputs) and [Go subscriptions](docs/subscriptions.md).
 
 Adder supports filtering events before they are output using multiple criteria.
 Each filter supports specifying multiple possible values separated by commas.

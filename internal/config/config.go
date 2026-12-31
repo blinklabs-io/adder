@@ -44,7 +44,28 @@ const (
 	DefaultOutputPlugin = "log"
 )
 
+// NamedOutput is a standalone output instance. Its options belong only to
+// that instance, including when several instances use the same plugin.
+type NamedOutput struct {
+	Name    string         `yaml:"name"`
+	Plugin  string         `yaml:"plugin"`
+	Options map[string]any `yaml:"options"`
+	Filters []OutputFilter `yaml:"filters"`
+}
+
+// OutputFilter selects a single event family and optional Cardano criteria.
+type OutputFilter struct {
+	Type              string   `yaml:"type"`
+	Addresses         []string `yaml:"addresses"`
+	Policies          []string `yaml:"policies"`
+	AssetFingerprints []string `yaml:"asset-fingerprints"`
+	PoolIDs           []string `yaml:"pool-ids"`
+	DRepIDs           []string `yaml:"drep-ids"`
+}
+
 type Config struct {
+	Outputs           []NamedOutput                        `yaml:"outputs,omitempty" ignored:"true"`
+	DiagnosticLevel   string                               `yaml:"diagnostic_level,omitempty" ignored:"true"`
 	ByronGenesis      ByronGenesisConfig                   `yaml:"byron_genesis"       envconfig:"BYRON_GENESIS"`
 	Plugin            map[string]map[string]map[string]any `yaml:"plugins"                                             ignored:"true"`
 	ConfigFile        string                               `yaml:"-"                                                   ignored:"true"`
@@ -137,6 +158,12 @@ func (c *Config) LoadWithFlags(configFile string, fs *pflag.FlagSet) error {
 			return fmt.Errorf("error parsing config file: %w", err)
 		}
 	}
+	if next.Outputs != nil {
+		if _, ok := os.LookupEnv("OUTPUT"); ok || (fs != nil && fs.Changed("output")) ||
+			plugin.HasOverrides(plugin.PluginTypeOutput, fs) || plugin.HasOverrides(plugin.PluginTypeFilter, fs) {
+			return errors.New("outputs conflicts with explicit output or filter settings")
+		}
+	}
 	if err := envconfig.Process("", next); err != nil {
 		var parse *envconfig.ParseError
 		if errors.As(err, &parse) {
@@ -216,6 +243,25 @@ func unmarshalConfigYAML(data []byte, cfg *Config) error {
 		return err
 	}
 	*cfg = Config(decoded.Current)
+	if _, specified := fields["outputs"]; specified {
+		if len(cfg.Outputs) == 0 {
+			return errors.New("outputs must contain at least one named output")
+		}
+		if err := validateSelectors(fields["outputs"]); err != nil {
+			return err
+		}
+		if _, single := fields["output"]; single || legacyPresent || len(cfg.Plugin["output"]) > 0 || len(cfg.Plugin["filter"]) > 0 {
+			return errors.New("outputs conflicts with output, logging, plugins.output or plugins.filter")
+		}
+	}
+	if _, specified := fields["diagnostic_level"]; specified {
+		if cfg.Outputs == nil {
+			return errors.New("diagnostic_level requires outputs")
+		}
+		if _, err := logging.ParseLevel(cfg.DiagnosticLevel); err != nil {
+			return fmt.Errorf("diagnostic_level: %w", err)
+		}
+	}
 	if !legacyPresent {
 		return nil
 	}
@@ -244,6 +290,36 @@ func unmarshalConfigYAML(data []byte, cfg *Config) error {
 		cfg.Plugin["output"]["log"] = make(map[string]any)
 	}
 	cfg.Plugin["output"]["log"]["level"] = level
+	return nil
+}
+
+// YAML null and an omitted slice both decode to nil. Reject an explicit
+// empty selector rather than silently broadening an output's subscription.
+func validateSelectors(raw any) error {
+	outputs, _ := raw.([]any)
+	for i, entry := range outputs {
+		out, _ := entry.(map[any]any)
+		value, specified := out["filters"]
+		if !specified {
+			continue
+		}
+		rules, _ := value.([]any)
+		if len(rules) == 0 {
+			return fmt.Errorf("outputs[%d]: filters must be a nonempty list", i)
+		}
+		for j, item := range rules {
+			rule, _ := item.(map[any]any)
+			for key, criterion := range rule {
+				if key == "type" {
+					continue
+				}
+				values, _ := criterion.([]any)
+				if len(values) == 0 {
+					return fmt.Errorf("outputs[%d].filters[%d]: %v must be a nonempty list", i, j, key)
+				}
+			}
+		}
+	}
 	return nil
 }
 

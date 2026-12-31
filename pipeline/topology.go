@@ -30,6 +30,11 @@ type startedPlugin struct {
 }
 
 func (p *Pipeline) validateTopology() error {
+	for i, rules := range p.outputRules {
+		if err := rules.Validate(); err != nil {
+			return fmt.Errorf("output[%d]: %w", i, err)
+		}
+	}
 	seen := make(map[plugin.ManagedPlugin]string)
 	groups := []struct {
 		role       plugin.PluginType

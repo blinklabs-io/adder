@@ -58,17 +58,17 @@ func validateNotificationInput(
 	if outputName != "notify-json" {
 		return nil
 	}
-	if inputName != "chainsync" {
-		return fmt.Errorf(
-			"notify-json requires chainsync input, got %q",
-			inputName,
-		)
-	}
 	outputOptions, err := resolved.Options(plugin.PluginTypeOutput, outputName)
 	if err != nil {
 		return err
 	}
-	configPath := outputOptions.String("config")
+	return validateNotificationConfig(resolved, inputName, outputOptions.String("config"))
+}
+
+func validateNotificationConfig(resolved *plugin.Configuration, inputName, configPath string) error {
+	if inputName != "chainsync" {
+		return fmt.Errorf("notify-json requires chainsync input, got %q", inputName)
+	}
 	if configPath == "" {
 		return errors.New("notify-json config path must not be empty")
 	}

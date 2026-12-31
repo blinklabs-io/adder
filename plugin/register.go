@@ -199,6 +199,28 @@ func (c *Configuration) New(
 	return p, nil
 }
 
+func (e PluginEntry) envName(option PluginOption) string {
+	return strings.ToUpper(strings.ReplaceAll(PluginTypeName(e.Type)+"-"+e.Name+"-"+option.Name, "-", "_"))
+}
+
+// HasOverrides checks explicit flags and environment aliases, including
+// those set to their defaults. Named instances cannot share these settings.
+func HasOverrides(kind PluginType, fs *pflag.FlagSet) bool {
+	for _, entry := range GetPlugins(kind) {
+		for _, o := range entry.Options {
+			if fs != nil && fs.Changed(o.flagName(PluginTypeName(kind), entry.Name)) {
+				return true
+			}
+			for _, name := range []string{entry.envName(o), o.CustomEnvVar} {
+				if _, set := os.LookupEnv(name); name != "" && set {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // ResolveConfig validates all supplied keys and scalar values, then snapshots
 // defaults < YAML < environment < explicitly changed flags. A nil lookup uses
 // os.LookupEnv; supply a lookup returning false for hermetic resolution.
@@ -265,13 +287,7 @@ func (e PluginEntry) resolve(
 			return Options{}, err
 		}
 		if lookup != nil {
-			env := strings.ToUpper(
-				strings.ReplaceAll(
-					PluginTypeName(e.Type)+"-"+e.Name+"-"+option.Name,
-					"-",
-					"_",
-				),
-			)
+			env := e.envName(option)
 			for _, name := range []string{env, option.CustomEnvVar} {
 				if name == "" {
 					continue
