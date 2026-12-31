@@ -109,3 +109,78 @@ To exercise recovery against a local Kafka broker, set
 `go test -race ./input/chainsync -run TestKafkaRecordingRecovery -count=1`.
 The test creates and removes a unique single-partition topic. With the
 variable unset, it uses an in-process Kafka protocol broker.
+
+## Replay and follow with Kafka
+
+Start the recorder first. Each independent worker needs its own group and
+checkpoint file. The file must be different from the recorder's file.
+The worker reads the start marker and all subsequent operations in order,
+then keeps polling the same topic. It needs no Cardano node, history service
+or managed configuration.
+
+```yaml
+input: kafka
+plugins:
+  input:
+    kafka:
+      brokers: 127.0.0.1:9092
+      topic: adder.chain.mainnet-1
+      group: audit
+      recording-id: mainnet-1
+      state-path: /var/lib/adder/audit.sqlite
+outputs:
+  - name: changes
+    plugin: log
+    options: {format: json, path: changes.jsonl}
+    filters:
+      - type: input.transaction
+      - type: input.rollback
+```
+
+Use one active worker per recording and group. Preserve the topic, group,
+recording ID and checkpoint when restarting. A new consumer with a fresh
+group and file needs the original start marker. Without a checkpoint an
+empty topic cannot start replay. A missing sequence, an inconsistent
+checkpoint or an unavailable required offset stops the worker. Recover
+the missing data before restarting. If a rollback
+crosses the recorded starting point, the worker returns `kafka.ErrBeforeStart`
+without advancing. Resume from a verified earlier recording if one exists,
+or start a new recording and rebuild the application baseline explicitly.
+Kafka cannot supply history from before recording began.
+
+### Application state in Go
+
+Set `Config.Replay` on the [Kafka input](kafka.md). Give `ReplayConfig` a
+`RecordingID` and either a SQLite `StatePath` or a caller-owned `state.Store`
+with atomic, durable `Set`. To checkpoint derived state, supply an `Apply`
+function with the following signature.
+
+```go
+func apply(ctx context.Context, previous []byte, op chainsync.Record, events []event.Event) ([]byte, error)
+```
+
+The function receives the start marker, each block and every rollback,
+including operations that match no output. Use the marker to initialize
+state. For a block, keep enough undo information to restore prior values.
+On rollback, restore the state at the target slot and hash. Return an error
+if the target cannot be restored. Keep this computation free of external
+side effects. A subsequent handler or storage failure can cause a retry.
+Use the same delivery handler setup as for a JSON consumer.
+
+After every required delivery succeeds, the worker saves the state, point,
+recording sequence, record digest and Kafka position in one write. Only then
+does it commit the next offset. It skips an identical retry of the last
+operation, even at a new offset. A block reapplied after a rollback has a
+new sequence and runs again. The CLI checkpoints progress only. External
+writes such as log lines can repeat if the worker stops before saving.
+Consumers that maintain their own views must also handle rollback events.
+
+If a commit loses group membership, the worker retries the checkpointed
+operation before advancing. It verifies a repeated record against the
+stored digest and skips its callbacks. If retention removed only operations
+already covered by the checkpoint, the worker can resume at the next
+required offset. It cannot recover a missing successor from the node.
+
+For the end-to-end recovery test, set `ADDER_TEST_KAFKA_BROKERS` and run
+`go test -race -count=1 ./input/chainsync ./input/kafka -run 'TestKafka(RecordingReplay|ReplayAndFollow)'`.
+The tests use temporary topics, SQLite checkpoints and a scripted peer.

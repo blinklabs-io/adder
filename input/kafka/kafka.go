@@ -29,6 +29,7 @@ type Config struct {
 	Username string
 	Password string
 	TLS      bool
+	Replay   *ReplayConfig
 }
 
 // Input delivers each batch in fetch order and commits only after processing.
@@ -36,6 +37,7 @@ type Input struct {
 	plugin.Base
 	cfg    Config
 	handle plugin.DeliveryHandler
+	worker *replayWorker
 }
 
 // New validates configuration without starting a consumer.
@@ -45,6 +47,13 @@ func New(cfg Config) (*Input, error) {
 	}
 	if strings.TrimSpace(cfg.Group) == "" {
 		return nil, errors.New("a Kafka consumer group is required")
+	}
+	if cfg.Replay != nil {
+		r := *cfg.Replay
+		if err := r.validate(); err != nil {
+			return nil, err
+		}
+		cfg.Replay = &r
 	}
 	cfg.Brokers = slices.Clone(cfg.Brokers)
 	return &Input{cfg: cfg}, nil
@@ -59,11 +68,22 @@ func (i *Input) SetDeliveryHandler(handle plugin.DeliveryHandler) { i.handle = h
 
 // StartContext opens a client and begins group consumption.
 func (i *Input) StartContext(ctx context.Context) error {
-	return i.StartRun(ctx, plugin.BaseConfig{}, i.start, plugin.ShutdownHooks{})
+	return i.StartRun(ctx, plugin.BaseConfig{}, i.start, i.hooks())
 }
 
 // Stop cancels pending work, leaves the consumer group and joins the reader.
-func (i *Input) Stop() error { return i.Shutdown(plugin.ShutdownHooks{}) }
+func (i *Input) Stop() error { return i.Shutdown(i.hooks()) }
+
+func (i *Input) hooks() plugin.ShutdownHooks {
+	return plugin.ShutdownHooks{AfterWait: func() error {
+		if i.worker == nil {
+			return nil
+		}
+		w := i.worker
+		i.worker = nil
+		return w.close()
+	}}
+}
 
 func (i *Input) start(ctx context.Context) error {
 	if i.handle == nil {
@@ -77,7 +97,7 @@ func (i *Input) start(ctx context.Context) error {
 	opts := kafkaconfig.Options(cfg.Brokers, cfg.Username, cfg.Password, cfg.TLS)
 	opts = append(opts,
 		kgo.WithContext(clientCtx),
-		kgo.ConsumerGroup(cfg.Group), kgo.ConsumeTopics(cfg.Topic),
+		kgo.ConsumerGroup(cfg.Group),
 		kgo.DisableAutoCommit(), kgo.BlockRebalanceOnPoll(),
 		kgo.OnPartitionsCallbackBlocked(func(context.Context, *kgo.Client) {
 			select {
@@ -87,6 +107,15 @@ func (i *Input) start(ctx context.Context) error {
 		}),
 		kgo.ConsumeStartOffset(kgo.NewOffset().AtStart()), kgo.ConsumeResetOffset(kgo.NoResetOffset()),
 	)
+	if cfg.Replay != nil {
+		worker, err := openReplay(cfg)
+		if err != nil {
+			stopClient()
+			return err
+		}
+		i.worker = worker
+		opts = append(opts, kgo.AdjustFetchOffsetsFn(i.replayOffset))
+	}
 	client, err := kgo.NewClient(opts...)
 	if err != nil {
 		stopClient()
@@ -99,7 +128,17 @@ func (i *Input) start(ctx context.Context) error {
 		client.Close()
 		return fmt.Errorf("connect Kafka consumer: %w", err)
 	}
+	if i.worker != nil {
+		if err := i.worker.checkTopic(check, client, cfg.Topic); err != nil {
+			stopClient()
+			client.Close()
+			return err
+		}
+	}
 	i.Go(func() {
+		// Register the worker that closes the client before subscribing.
+		// An assignment callback can fail the run as soon as we join.
+		client.AddConsumeTopics(cfg.Topic)
 		if err := i.consume(ctx, client, rebalance); err != nil && ctx.Err() == nil {
 			i.Fail(err)
 		}
@@ -167,13 +206,18 @@ func (i *Input) polledRecords(fetches kgo.Fetches) ([]*kgo.Record, error) {
 }
 
 func (i *Input) consume(ctx context.Context, client *kgo.Client, rebalance <-chan struct{}) error {
+	limit := 64
+	if i.worker != nil {
+		// Keep the durable checkpoint at most one operation ahead of Kafka.
+		limit = 1
+	}
 	for ctx.Err() == nil {
 		// Discard a notification left over from the previous poll.
 		select {
 		case <-rebalance:
 		default:
 		}
-		fetches := client.PollRecords(ctx, 64)
+		fetches := client.PollRecords(ctx, limit)
 		records, err := i.polledRecords(fetches)
 		if err != nil {
 			return err
@@ -217,20 +261,31 @@ func (i *Input) commitBatch(ctx context.Context, client *kgo.Client, records []*
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if !retry {
-			return nil
+		if retry {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-rebalance:
+			case <-time.After(delay):
+				continue
+			}
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-rebalance:
-			return nil
-		case <-time.After(delay):
+		if i.worker != nil {
+			// A rejoin can retain buffered records. Re-read the durable
+			// operation before advancing the checkpoint past a lost commit.
+			r := records[0]
+			client.SetOffsets(map[string]map[int32]kgo.EpochOffset{
+				r.Topic: {r.Partition: {Epoch: r.LeaderEpoch, Offset: r.Offset}},
+			})
 		}
+		return nil
 	}
 }
 
 func (i *Input) process(ctx context.Context, r *kgo.Record) error {
+	if i.worker != nil {
+		return i.worker.process(ctx, r, i.handle)
+	}
 	evt, err := event.DecodePublished(r.Value)
 	if err != nil {
 		return fmt.Errorf("decode published event: %w", err)

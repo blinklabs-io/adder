@@ -14,6 +14,7 @@ import (
 
 	"github.com/blinklabs-io/adder/event"
 	eventfilter "github.com/blinklabs-io/adder/filter/event"
+	"github.com/blinklabs-io/adder/internal/kafkatest"
 	"github.com/blinklabs-io/adder/output/embedded"
 	"github.com/blinklabs-io/adder/pipeline"
 	"github.com/blinklabs-io/adder/plugin"
@@ -63,31 +64,12 @@ func newTestTopic(t *testing.T) (Config, *kgo.Client) {
 }
 
 func committed(ctx context.Context, c *kgo.Client, cfg Config) (int64, error) {
-	req := kmsg.NewPtrOffsetFetchRequest()
-	group := kmsg.NewOffsetFetchRequestGroup()
-	group.Group = cfg.Group
-	group.Topics = []kmsg.OffsetFetchRequestGroupTopic{{Topic: cfg.Topic, Partitions: []int32{0}}}
-	req.Groups = []kmsg.OffsetFetchRequestGroup{group}
-	resp, err := req.RequestWith(ctx, c)
-	if err != nil {
-		return 0, err
-	}
-	if len(resp.Groups) != 1 || len(resp.Groups[0].Topics) != 1 || len(resp.Groups[0].Topics[0].Partitions) != 1 {
-		return 0, fmt.Errorf("missing group offset: %+v", resp.Groups)
-	}
-	part := resp.Groups[0].Topics[0].Partitions[0]
-	return part.Offset, errors.Join(kerr.ErrorForCode(resp.Groups[0].ErrorCode), kerr.ErrorForCode(part.ErrorCode))
+	return kafkatest.Committed(ctx, c, cfg.Topic, cfg.Group)
 }
 
 func waitForOffset(t *testing.T, c *kgo.Client, cfg Config, offset int64) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
-	require.EventuallyWithT(t, func(cT *assert.CollectT) {
-		got, err := committed(ctx, c, cfg)
-		require.NoError(cT, err)
-		require.Equal(cT, offset, got)
-	}, 15*time.Second, 50*time.Millisecond)
+	kafkatest.WaitForOffset(t, c, cfg.Topic, cfg.Group, offset)
 }
 
 func assertCommitted(t *testing.T, client *kgo.Client, cfg Config, want int64) {

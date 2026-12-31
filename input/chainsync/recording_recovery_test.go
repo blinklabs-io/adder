@@ -23,8 +23,12 @@ import (
 // exerciseRecorder loses the reply to an accepted block. The second peer
 // accepts only that block's point, so querying the current tip again or
 // falling back to any other intersection fails the handshake script.
-func exerciseRecorder(t *testing.T, publisher func() (func(context.Context, []byte) error, func())) {
+// The first block's timestamp must come from its published bytes because
+// the lost acknowledgement prevents the initial live delivery.
+func exerciseRecorder(t *testing.T, publisher func() (func(context.Context, []byte) error, func())) ([]event.Event, time.Time) {
 	t.Helper()
+	var firstBlockTime time.Time
+	var live []event.Event
 	path := filepath.Join(t.TempDir(), "record.sqlite")
 	blockType, block := recordingBlock(t)
 	start := ochainsync.Tip{Point: ocommon.NewPoint(block.SlotNumber()-1, block.PrevHash().Bytes())}
@@ -48,12 +52,19 @@ func exerciseRecorder(t *testing.T, publisher func() (func(context.Context, []by
 					return err
 				}
 				if attempt == 0 && record.Sequence == 1 {
+					firstBlockTime = time.Unix(0, record.UnixNano).UTC()
 					return ackLost
 				}
 				return nil
 			})
 			require.NoError(t, err)
-			c := New(WithRecorder(rec), WithNetworkMagic(mock.MockNetworkMagic), WithIntersectTip(true))
+			delivered := make(chan struct{})
+			c := New(WithRecorder(rec), WithNetworkMagic(mock.MockNetworkMagic), WithIntersectTip(true),
+				WithStatusUpdateFunc(func(status ChainSyncStatus) {
+					if status.BlockNumber == next.BlockNumber {
+						close(delivered)
+					}
+				}))
 			plugintest.StartBase(t, &c.Base, chainSyncBaseConfig())
 			defer func() { require.NoError(t, c.Stop()) }()
 			steps := []mock.ConversationEntry{mock.ConversationEntryHandshakeRequestGeneric, mock.ConversationEntryHandshakeNtCResponse}
@@ -92,18 +103,25 @@ func exerciseRecorder(t *testing.T, publisher func() (func(context.Context, []by
 				}
 				return
 			}
-			for _, typ := range []string{event.TypeRollback, event.TypeBlock, event.TypeTransaction} {
-				select {
-				case evt := <-c.OutputChan():
-					require.Equal(t, typ, evt.Type)
-				case <-c.Failed():
-					t.Fatalf("recording failed after restart: %v", c.Failure())
-				case <-timeout:
-					t.Fatalf("missing %s after restart", typ)
+			select {
+			case <-delivered:
+				// Status advances only after the entire event batch is emitted.
+				out := c.OutputChan()
+				for range len(out) {
+					live = append(live, <-out)
 				}
+			case <-c.Failed():
+				t.Fatalf("recording failed after restart: %v", c.Failure())
+			case <-timeout:
+				t.Fatal("missing block after restart")
 			}
 		}()
 	}
+	require.NotEmpty(t, live)
+	require.Equal(t, event.TypeRollback, live[0].Type)
+	require.Equal(t, event.RollbackEvent{SlotNumber: start.Point.Slot, BlockHash: block.PrevHash().String()}, live[0].Payload)
+	checkFixtureEvents(t, live[1:], block, mock.MockNetworkMagic, false)
+	return live, firstBlockTime
 }
 
 func checkRecording(t *testing.T, raw [][]byte) {
