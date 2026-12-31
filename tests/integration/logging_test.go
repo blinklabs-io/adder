@@ -114,7 +114,8 @@ func TestOutputLevelIntegration(t *testing.T) {
 	}
 	require.Equal(t, want, p.events(t, len(want)))
 	p.healthy(t)
-	p.stop(t, syscall.SIGTERM)
+	// Error-only logging deliberately suppresses the startup message.
+	p.signalAndWait(t, syscall.SIGTERM)
 	require.Empty(t, p.read(t, "stdout.log"))
 	require.Empty(t, p.read(t, "stderr.log"))
 	require.NotContains(t, p.read(t, "stderr.log"), `"level":"ERROR"`)
