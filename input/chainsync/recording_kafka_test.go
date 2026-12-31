@@ -152,8 +152,10 @@ func TestKafkaRecordingConfiguration(t *testing.T) {
 	}
 
 	// Neither run received a block. Exactly one start marker must be
-	// durable across both starts, even if the topic was never polled.
-	client, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	// durable across both starts and identify the configured recording.
+	client, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{
+		topic: {0: kgo.NewOffset().AtStart()},
+	}))
 	require.NoError(t, err)
 	defer client.Close()
 	req := kmsg.NewPtrListOffsetsRequest()
@@ -168,6 +170,15 @@ func TestKafkaRecordingConfiguration(t *testing.T) {
 	require.NoError(t, kerr.ErrorForCode(end.ErrorCode))
 	if end.Offset != 1 {
 		t.Fatalf("expected one Kafka start marker across two starts, got end offset %d", end.Offset)
+	}
+	fetches := client.PollRecords(ctx, 1)
+	require.NoError(t, fetches.Err())
+	records := fetches.Records()
+	require.Len(t, records, 1)
+	marker, err := DecodeRecord(records[0].Value)
+	require.NoError(t, err)
+	if marker.Kind != RecordStart || marker.RecordingID != "feed" {
+		t.Fatalf("expected a start marker for feed, got %q for %q", marker.Kind, marker.RecordingID)
 	}
 }
 

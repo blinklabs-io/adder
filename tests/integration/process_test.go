@@ -212,6 +212,17 @@ func (p *process) events(t *testing.T, count int) []string {
 
 func (p *process) stop(t *testing.T, signal os.Signal) {
 	t.Helper()
+	// The pipeline can serve healthy requests before the CLI has installed
+	// its signal handler. Wait for the same milestone as the CLI shutdown test.
+	require.Eventually(t, func() bool {
+		data, err := os.ReadFile(filepath.Join(p.dir, "stderr.log"))
+		return err == nil && strings.Contains(string(data), "Adder started, waiting for shutdown signal")
+	}, 5*time.Second, 10*time.Millisecond, "Adder did not reach its shutdown loop")
+	p.signalAndWait(t, signal)
+}
+
+func (p *process) signalAndWait(t *testing.T, signal os.Signal) {
+	t.Helper()
 	require.NoError(t, p.cmd.Process.Signal(signal))
 	select {
 	case <-p.done:
