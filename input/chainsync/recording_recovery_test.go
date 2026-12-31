@@ -23,9 +23,11 @@ import (
 // exerciseRecorder loses the reply to an accepted block. The second peer
 // accepts only that block's point, so querying the current tip again or
 // falling back to any other intersection fails the handshake script.
-// Return all live events emitted after the recorder restarts.
-func exerciseRecorder(t *testing.T, publisher func() (func(context.Context, []byte) error, func())) []event.Event {
+// The first block's timestamp must come from its published bytes because
+// the lost acknowledgement prevents the initial live delivery.
+func exerciseRecorder(t *testing.T, publisher func() (func(context.Context, []byte) error, func())) ([]event.Event, time.Time) {
 	t.Helper()
+	var firstBlockTime time.Time
 	var live []event.Event
 	path := filepath.Join(t.TempDir(), "record.sqlite")
 	blockType, block := recordingBlock(t)
@@ -50,6 +52,7 @@ func exerciseRecorder(t *testing.T, publisher func() (func(context.Context, []by
 					return err
 				}
 				if attempt == 0 && record.Sequence == 1 {
+					firstBlockTime = time.Unix(0, record.UnixNano).UTC()
 					return ackLost
 				}
 				return nil
@@ -114,11 +117,11 @@ func exerciseRecorder(t *testing.T, publisher func() (func(context.Context, []by
 			}
 		}()
 	}
-	require.GreaterOrEqual(t, len(live), 3)
+	require.NotEmpty(t, live)
 	require.Equal(t, event.TypeRollback, live[0].Type)
-	require.Equal(t, event.TypeBlock, live[1].Type)
-	require.Equal(t, event.TypeTransaction, live[2].Type)
-	return live
+	require.Equal(t, event.RollbackEvent{SlotNumber: start.Point.Slot, BlockHash: block.PrevHash().String()}, live[0].Payload)
+	checkFixtureEvents(t, live[1:], block, mock.MockNetworkMagic, false)
+	return live, firstBlockTime
 }
 
 func checkRecording(t *testing.T, raw [][]byte) {

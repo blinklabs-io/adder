@@ -28,7 +28,7 @@ func TestKafkaRecordingReplay(t *testing.T) {
 	}
 	topic := fmt.Sprintf("adder-replay-%d", time.Now().UnixNano())
 	chainsync.CreateRecordingTopic(t, brokers, topic)
-	live := chainsync.ExerciseRecorder(t, func() (func(context.Context, []byte) error, func()) {
+	live, firstBlockTime := chainsync.ExerciseRecorder(t, func() (func(context.Context, []byte) error, func()) {
 		client, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.AllowIdempotentProduceCancellation())
 		require.NoError(t, err)
 		return chainsync.KafkaPublisher(client, topic), client.Close
@@ -79,8 +79,7 @@ func TestKafkaRecordingReplay(t *testing.T) {
 		require.Len(t, got, len(want))
 		for i, evt := range want {
 			if attempt == 0 {
-				// The first application has its own recording timestamp.
-				evt.Timestamp = got[0].Timestamp
+				evt.Timestamp = firstBlockTime
 			}
 			requireReplayEvent(t, evt, got[i])
 		}
@@ -89,6 +88,9 @@ func TestKafkaRecordingReplay(t *testing.T) {
 
 func requireReplayEvent(t *testing.T, want, got event.Event) {
 	t.Helper()
+	if !want.Timestamp.Equal(got.Timestamp) {
+		t.Fatalf("replay changed %s timestamp from %s to %s", want.Type, want.Timestamp, got.Timestamp)
+	}
 	require.Equal(t, want.Context, got.Context)
 	require.IsType(t, want.Payload, got.Payload)
 	// These ledger values are intentionally omitted from the event JSON.

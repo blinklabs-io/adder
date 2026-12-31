@@ -10,6 +10,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -92,17 +94,32 @@ func TestReplayCheckpoint(t *testing.T) {
 	storage.err = nil
 	seen = make([]string, 0)
 	require.NoError(t, run(1, block))
-	want, err := block.Events()
-	require.NoError(t, err)
-	require.Len(t, seen, len(want))
-	for n, e := range want {
-		require.Equal(t, e.Type, seen[n])
+	// The mainnet fixture has one vote delegation in transaction 22.
+	want := []string{event.TypeBlock}
+	for i := range 25 {
+		want = append(want, event.TypeTransaction)
+		if i == 22 {
+			want = append(want, event.TypeGovernance)
+		}
+	}
+	if !slices.Equal(want, seen) {
+		t.Fatalf("replay must deliver 25 transactions and governance after transaction 22, got %d events", len(seen))
 	}
 	// Restart before the offset commit, then retry the same producer write.
 	worker = load()
 	require.NoError(t, run(1, block))
 	require.NoError(t, run(2, block))
 	require.Len(t, seen, len(want))
+	retry := load().saved
+	require.NotNil(t, retry)
+	if retry.Offset != 2 || retry.Sequence != 1 {
+		t.Fatalf("retry should advance only the offset to 2, got offset %d sequence %d", retry.Offset, retry.Sequence)
+	}
+	disconnected := block
+	disconnected.Sequence = 2
+	if err := run(3, disconnected); !errors.Is(err, ErrReplayGap) {
+		t.Fatalf("expected replay gap for block with wrong predecessor, got %v", err)
+	}
 	for name, change := range map[string]func(*chainsync.Record){
 		"gap":        func(r *chainsync.Record) { r.Sequence++ },
 		"foreign ID": func(r *chainsync.Record) { r.RecordingID = "other" },
@@ -151,10 +168,14 @@ func TestKafkaReplayAndFollow(t *testing.T) {
 	cfg, client := newTestTopic(t)
 	marker, block, rollback := recording(t)
 	var steps []uint64
-	cfg.Replay = &ReplayConfig{RecordingID: "feed", StatePath: filepath.Join(t.TempDir(), "worker.db"), Apply: func(_ context.Context, prev []byte, record chainsync.Record, _ []event.Event) ([]byte, error) {
+	var firstBlockEvents int
+	cfg.Replay = &ReplayConfig{RecordingID: "feed", StatePath: filepath.Join(t.TempDir(), "worker.db"), Apply: func(_ context.Context, prev []byte, record chainsync.Record, events []event.Event) ([]byte, error) {
 		steps = append(steps, record.Sequence)
 		switch record.Kind {
 		case chainsync.RecordBlock:
+			if record.Sequence == 1 {
+				firstBlockEvents = len(events)
+			}
 			if len(prev) != 0 {
 				return nil, errors.New("block already applied")
 			}
@@ -168,13 +189,20 @@ func TestKafkaReplayAndFollow(t *testing.T) {
 		return prev, nil
 	}}
 	var deliveries int
+	var firstTimestamp int64
 	transactions, err := eventfilter.Compile([]string{event.TypeTransaction})
 	require.NoError(t, err)
 	newConsumer := func() *Input {
 		in, err := New(cfg)
 		require.NoError(t, err)
 		// A filtered-out rollback must still run Apply and advance state.
-		callback := subscription.Filter(transactions, func(_ context.Context, _ event.Event) error { deliveries++; return nil })
+		callback := subscription.Filter(transactions, func(_ context.Context, evt event.Event) error {
+			if deliveries == 0 {
+				firstTimestamp = evt.Timestamp.UnixNano()
+			}
+			deliveries++
+			return nil
+		})
 		in.SetDeliveryHandler(plugin.DeliveryHandler(callback))
 		t.Cleanup(func() { require.NoError(t, in.Stop()) })
 		return in
@@ -186,8 +214,13 @@ func TestKafkaReplayAndFollow(t *testing.T) {
 	require.NoError(t, first.StartContext(t.Context()))
 	waitForOffset(t, client, cfg, 2)
 	require.NoError(t, first.Stop())
-	once := deliveries
-	require.Positive(t, once)
+	if firstBlockEvents != 27 {
+		t.Fatalf("Apply expected a block, 25 transactions and one governance event, got %d events", firstBlockEvents)
+	}
+	require.Equal(t, 25, deliveries)
+	if firstTimestamp != block.UnixNano {
+		t.Fatalf("replay timestamp %d does not match recorded timestamp %d", firstTimestamp, block.UnixNano)
+	}
 	publish(t, client, operation(t, 2, block), operation(t, 3, rollback))
 	second := newConsumer()
 	require.NoError(t, second.StartContext(t.Context()))
@@ -207,7 +240,7 @@ func TestKafkaReplayAndFollow(t *testing.T) {
 	}
 	require.NoError(t, second.Stop())
 	waitForOffset(t, client, cfg, 5)
-	require.Equal(t, once*2, deliveries)
+	require.Equal(t, 50, deliveries)
 	require.Equal(t, []uint64{0, 1, 2, 3}, steps)
 }
 
@@ -342,4 +375,88 @@ func TestReplayFromOrigin(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, w.store.Set(w.key, raw))
 	require.ErrorContains(t, w.restore(), "invalid Kafka replay checkpoint")
+}
+
+func TestKafkaReplayChecksChainAndGroupBeforeDelivery(t *testing.T) {
+	cfg, client := newTestTopic(t)
+	marker, block, _ := recording(t)
+	marker.Point.Hash = bytes.Repeat([]byte{0x42}, 32)
+	publish(t, client, operation(t, 0, marker), operation(t, 1, block))
+	// The first run commits the marker and rejects a disconnected block.
+	// A fresh checkpoint must then reject the existing group position.
+	for _, reason := range []string{"block does not extend the checkpoint", "group offset 1 does not match worker checkpoint"} {
+		p, err := plugin.GetPlugin(plugin.PluginTypeInput, "kafka", map[string]any{
+			"brokers": strings.Join(cfg.Brokers, ","),
+			"topic":   cfg.Topic, "group": cfg.Group, "recording-id": marker.RecordingID,
+			"state-path": filepath.Join(t.TempDir(), "worker.db"),
+		})
+		require.NoError(t, err)
+		in := p.(*Input)
+		in.SetDeliveryHandler(func(context.Context, event.Event) error {
+			return errors.New("delivered a disconnected block")
+		})
+		failure := replayFailure(t, in)
+		if !errors.Is(failure, ErrReplayGap) || !strings.Contains(failure.Error(), reason) {
+			t.Fatalf("expected replay gap %q, got %v", reason, failure)
+		}
+		requireMarkerOnly(t, client, cfg)
+	}
+}
+
+func TestKafkaReplayStoreFailureStopsCommit(t *testing.T) {
+	cfg, client := newTestTopic(t)
+	marker, block, rollback := recording(t)
+	publish(t, client, operation(t, 0, marker), operation(t, 1, block), operation(t, 2, rollback))
+	store, err := state.NewSqliteStore(":memory:")
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Close()) }()
+	storage := &failingStore{Store: store}
+	cfg.Replay = &ReplayConfig{RecordingID: marker.RecordingID, Store: storage}
+	in, err := New(cfg)
+	require.NoError(t, err)
+	full := errors.New("disk full while checkpointing block")
+	in.SetDeliveryHandler(func(_ context.Context, e event.Event) error {
+		switch e.Type {
+		case event.TypeBlock:
+			storage.err = full
+		case event.TypeRollback:
+			return errors.New("advanced to rollback after a failed checkpoint")
+		}
+		return nil
+	})
+	if failure := replayFailure(t, in); !errors.Is(failure, full) {
+		t.Fatalf("expected block storage error, got %v", failure)
+	}
+	requireMarkerOnly(t, client, cfg)
+	worker, err := openReplay(cfg)
+	require.NoError(t, err)
+	require.NotNil(t, worker.saved)
+	require.Equal(t, marker.Point, worker.saved.Point)
+	require.Zero(t, worker.saved.Sequence)
+}
+
+func replayFailure(t *testing.T, in *Input) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	require.NoError(t, in.StartContext(ctx))
+	defer func() { require.NoError(t, in.Stop()) }()
+	select {
+	case <-in.Failed():
+		return in.Failure()
+	case <-ctx.Done():
+		t.Fatal("worker did not report the replay failure")
+		return ctx.Err()
+	}
+}
+
+func requireMarkerOnly(t *testing.T, client *kgo.Client, cfg Config) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	offset, err := committed(ctx, client, cfg)
+	require.NoError(t, err)
+	if offset != 1 {
+		t.Fatalf("expected only the marker committed after replay failed, next offset %d", offset)
+	}
 }
