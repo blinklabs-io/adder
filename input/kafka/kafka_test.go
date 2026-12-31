@@ -90,6 +90,17 @@ func waitForOffset(t *testing.T, c *kgo.Client, cfg Config, offset int64) {
 	}, 15*time.Second, 50*time.Millisecond)
 }
 
+func assertCommitted(t *testing.T, client *kgo.Client, cfg Config, want int64) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	got, err := committed(ctx, client, cfg)
+	require.NoError(t, err)
+	if got != want {
+		t.Fatalf("consumer group committed offset %d, want %d", got, want)
+	}
+}
+
 func publish(t *testing.T, c *kgo.Client, records ...*kgo.Record) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -108,7 +119,11 @@ func TestKafkaPendingOffsetAndReassignment(t *testing.T) {
 		prefix[i] = &kgo.Record{Value: miss}
 	}
 	publish(t, client, prefix...)
-	accepted := make(chan uint64, 2)
+	type delivery struct {
+		owner *pipeline.Pipeline
+		fee   uint64
+	}
+	accepted := make(chan delivery, 2)
 	release := make(chan struct{})
 	start := func() *pipeline.Pipeline {
 		p := pipeline.New()
@@ -119,7 +134,7 @@ func TestKafkaPendingOffsetAndReassignment(t *testing.T) {
 		require.NoError(t, err)
 		p.AddFilteredOutput(embedded.New(embedded.WithContextCallbackFunc(func(ctx context.Context, e event.Event) error {
 			select {
-			case accepted <- e.Payload.(event.TransactionEvent).Fee:
+			case accepted <- delivery{p, e.Payload.(event.TransactionEvent).Fee}:
 			case <-ctx.Done():
 				return ctx.Err()
 			}
@@ -138,16 +153,13 @@ func TestKafkaPendingOffsetAndReassignment(t *testing.T) {
 		select {
 		case <-p.Failed():
 			t.Fatalf("consumer failed: %v", p.Failure())
-		case fee := <-accepted:
-			require.Equal(t, uint64(80), fee)
+		case got := <-accepted:
+			require.Same(t, p, got.owner, "wrong consumer received offset 80")
+			require.Equal(t, uint64(80), got.fee)
 		case <-time.After(15 * time.Second):
 			t.Fatal("consumer did not receive offset 80")
 		}
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		got, err := committed(ctx, client, cfg)
-		require.NoError(t, err)
-		require.Equal(t, int64(80), got)
+		assertCommitted(t, client, cfg, 80)
 	}
 	first := start()
 	waitForOffset(t, client, cfg, 80)
@@ -171,7 +183,7 @@ func TestKafkaPendingOffsetAndReassignment(t *testing.T) {
 		require.NoError(cT, kerr.ErrorForCode(resp.Groups[0].ErrorCode))
 		require.Len(cT, resp.Groups[0].Members, 2)
 	}, 15*time.Second, 50*time.Millisecond)
-	waitForOffset(t, client, cfg, 80)
+	assertCommitted(t, client, cfg, 80)
 	require.Empty(t, accepted)
 	require.NoError(t, restarted.Stop())
 	pending(second)
@@ -185,7 +197,52 @@ func TestKafkaPendingOffsetAndReassignment(t *testing.T) {
 		t.Fatal("malformed record did not fail the consumer")
 	}
 	require.NoError(t, second.Stop())
-	waitForOffset(t, client, cfg, 82)
+	assertCommitted(t, client, cfg, 82)
+}
+
+func TestKafkaHandlerFailureStopsPartition(t *testing.T) {
+	cfg, client := newTestTopic(t)
+	tx := func(fee int) *kgo.Record {
+		return &kgo.Record{Value: []byte(fmt.Sprintf(`{"type":"input.transaction","timestamp":"2026-01-01T00:00:00Z","payload":{"blockHash":"","inputs":[],"outputs":[],"fee":%d}}`, fee))}
+	}
+	// The malformed tail makes a swallowed handler error observable as a
+	// failure at offset 2, even if no further valid records arrive.
+	publish(t, client, tx(11), tx(29), &kgo.Record{Value: []byte("bad JSON")})
+	source, err := New(cfg)
+	require.NoError(t, err)
+	failure := errors.New("required sink failed")
+	var fees []uint64
+	source.SetDeliveryHandler(func(_ context.Context, e event.Event) error {
+		fee := e.Payload.(event.TransactionEvent).Fee
+		fees = append(fees, fee)
+		if fee == 29 {
+			return failure
+		}
+		return nil
+	})
+	require.NoError(t, source.StartContext(t.Context()))
+	t.Cleanup(func() { require.NoError(t, source.Stop()) })
+	select {
+	case <-source.Failed():
+	case <-time.After(15 * time.Second):
+		t.Fatal("consumer did not report a failure")
+	}
+	require.NoError(t, source.Stop())
+	if len(fees) != 2 || fees[0] != 11 || fees[1] != 29 {
+		t.Fatalf("partition delivered fees %v, want [11 29] in offset order", fees)
+	}
+	if !errors.Is(source.Failure(), failure) {
+		t.Fatalf("expected handler failure at offset 1, got %v", source.Failure())
+	}
+	require.ErrorContains(t, source.Failure(), "partition 0 offset 1")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	got, err := committed(ctx, client, cfg)
+	require.NoError(t, err)
+	// A completed first record may be in its own batch.
+	if got != -1 && got != 1 {
+		t.Fatalf("committed offset %d after handler failed at offset 1", got)
+	}
 }
 
 func TestKafkaStopUnavailableCoordinator(t *testing.T) {
