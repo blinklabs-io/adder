@@ -52,18 +52,27 @@ type TransactionEvent struct {
 	TransactionCbor byteSliceJsonHex              `json:"transactionCbor,omitempty"`
 	Fee             uint64                        `json:"fee"`
 	TTL             uint64                        `json:"ttl,omitempty"`
+	// MetadataJSON retains published metadata when transactionCbor is absent.
+	// The JSON representation alone cannot distinguish text from byte strings.
+	MetadataJSON json.RawMessage `json:"-"`
 }
 
 // MarshalJSON implements json.Marshaler so that Witnesses (not JSON-serializable) are omitted
 // when logging or serializing events.
 func (e TransactionEvent) MarshalJSON() ([]byte, error) {
 	type alias TransactionEvent
-	return json.Marshal(&struct {
-		Witnesses *struct{} `json:"witnesses,omitempty"` // override: omit non-JSON-serializable TransactionWitnessSet
+	type published struct {
+		Witnesses *struct{} `json:"witnesses,omitempty"`
 		*alias
-	}{
-		alias: (*alias)(&e),
-	})
+	}
+	value := published{alias: (*alias)(&e)}
+	if e.Metadata == nil && len(e.MetadataJSON) > 0 {
+		return json.Marshal(struct {
+			published
+			Metadata json.RawMessage `json:"metadata"`
+		}{value, e.MetadataJSON})
+	}
+	return json.Marshal(value)
 }
 
 func NewTransactionContext(

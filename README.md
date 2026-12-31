@@ -600,6 +600,23 @@ The [library examples](https://docs.blinklabs.io/guides/adder/library-examples/o
 - [Writing managed plugins](https://docs.blinklabs.io/guides/adder/library-examples/plugins/) with lifecycle tests
 
 
+### Matching published events
+
+For a Kafka or RabbitMQ feed configured with `event-types: "transactions,rollbacks"`,
+pass the message body to `event.DecodePublished`. It returns a typed
+`event.TransactionEvent` or `event.RollbackEvent` in the event payload.
+Handle decoding errors before applying a matcher. Unsupported event types,
+incomplete points and missing output fields return errors. Plain
+`json.Unmarshal` into `event.Event` retains its existing generic behavior.
+
+Address, policy and asset fingerprint rules work with the published outputs
+and any resolved inputs. The decoder performs no external lookups. If a rule
+requires spent outputs, enable input resolution on the publisher and check
+that those outputs are present. For native transactions, votes or typed
+metadata, enable `include-cbor` on a source that provides transaction CBOR.
+Without it, the decoder preserves metadata in `TransactionEvent.MetadataJSON`
+because the wire format can represent bytes and text identically.
+
 ### Pipeline startup and shutdown
 
 Outputs start first, then filters in reverse chain order, then inputs. This

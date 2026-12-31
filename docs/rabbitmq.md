@@ -27,3 +27,5 @@ no persistent output queue, so pending events may be lost on restart. See the
 For a live test, declare a durable queue, configure the default exchange and
 its name as `routing-key`, publish a selected event, and consume its JSON.
 Then use an unbound routing key and verify the mandatory return is reported.
+
+See [two independent applications](broker-consumers.md) for a shared transaction and rollback feed.

@@ -44,3 +44,5 @@ and rollback events, and consume from the beginning to inspect record keys,
 values, and partition ordering. Then stop the broker and confirm Adder reports
 an output error. The package test uses franz-go's [in-process Kafka protocol broker](https://github.com/twmb/franz-go/blob/master/docs/testing.md)
 to inspect the produce request, topic ID, key, JSON value, and `acks=-1`.
+
+See [two independent applications](broker-consumers.md) for a shared transaction and rollback feed.
