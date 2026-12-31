@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"testing/synctest"
 
 	"github.com/blinklabs-io/adder/event"
 	eventfilter "github.com/blinklabs-io/adder/filter/event"
@@ -50,14 +51,45 @@ func TestPerOutputSelection(t *testing.T) {
 		}
 		for _, want := range []event.Event{a, b, rewind, a} {
 			got := reports.next(t)
+			require.Equal(t, want.Type, got.Type)
 			require.Equal(t, want.Payload, got.Payload)
 		}
 		for _, want := range []event.Event{a, rewind, a} {
 			got := alerts.next(t)
+			require.Equal(t, want.Type, got.Type)
 			require.Equal(t, want.Payload, got.Payload)
 		}
 		require.NoError(t, p.Stop())
 	}
+}
+
+func TestSelectiveMiss(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := New()
+		in := &fakeInput{}
+		left, right := newCollectOutput(3), newCollectOutput(3)
+		observed := make(chan event.Event, 3)
+		p.AddInput(in)
+		p.AddFilteredOutput(left, selectedTx{1})
+		p.AddFilteredOutput(right, selectedTx{2})
+		p.RegisterObserver(observed)
+		require.NoError(t, p.Start())
+		defer func() { require.NoError(t, p.Stop()) }()
+
+		in.emit(event.Event{Type: event.TypeTransaction, Payload: 1})
+		in.emit(event.Event{Type: event.TypeBlock, Payload: "neither"})
+		in.emit(event.Event{Type: event.TypeTransaction, Payload: 2})
+		synctest.Wait()
+
+		require.Len(t, left.received, 1)
+		require.Len(t, right.received, 1)
+		require.Equal(t, 1, (<-left.received).Payload)
+		require.Equal(t, 2, (<-right.received).Payload)
+		require.Len(t, observed, 3)
+		for _, want := range []any{1, "neither", 2} {
+			require.Equal(t, want, (<-observed).Payload)
+		}
+	})
 }
 
 type selectEvery struct{ n int }
