@@ -113,10 +113,15 @@ func init() {
 					Description:  "number of confirmations required before emitting events",
 					DefaultValue: uint(0),
 				},
+				{Name: "recording-id", Type: plugin.PluginOptionTypeString, DefaultValue: "", Description: "stable ID of the ChainSync recording"},
+				{Name: "recording-topic", Type: plugin.PluginOptionTypeString, DefaultValue: "", Description: "dedicated Kafka topic for full blocks and rollbacks"},
+				{Name: "recording-brokers", Type: plugin.PluginOptionTypeString, DefaultValue: "", Description: "comma-separated Kafka bootstrap host:port addresses"},
+				{Name: "recording-batch-max-bytes", Type: plugin.PluginOptionTypeInt, DefaultValue: defaultRecordingBatchBytes, Description: "maximum uncompressed Kafka batch size for a recording, in bytes"},
+				{Name: "recording-tls", Type: plugin.PluginOptionTypeBool, DefaultValue: false, Description: "use TLS for the Kafka recording producer"},
 				{
 					Name:         "state-path",
 					Type:         plugin.PluginOptionTypeString,
-					Description:  "path to a SQLite database file for persisting the chainsync cursor across restarts; if unset, no cursor is persisted",
+					Description:  "SQLite file for the ChainSync cursor or pending Kafka recording",
 					DefaultValue: "",
 				},
 			},
@@ -230,7 +235,13 @@ func newFromOptions(values plugin.Options) (plugin.ManagedPlugin, error) {
 			WithIntersectTip(values.Bool("intersect-tip")),
 		)
 	}
-	if statePath := values.String("state-path"); statePath != "" {
+	recording, err := recordingOptions(values)
+	if err != nil {
+		return nil, err
+	}
+	if recording != nil {
+		opts = append(opts, func(c *ChainSync) { c.kafkaRecording = recording })
+	} else if statePath := values.String("state-path"); statePath != "" {
 		store, err := state.NewSqliteStore(statePath)
 		if err != nil {
 			return nil, fmt.Errorf("state-path: %w", err)

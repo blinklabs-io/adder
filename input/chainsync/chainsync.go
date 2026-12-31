@@ -19,8 +19,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log/slog"
-	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -56,8 +54,8 @@ const (
 	// can see 1000+ events queued before the output drains them.
 	eventChanBuffer = 2048
 
-	// connCloseTimeout bounds how long a node connection close waits for
-	// the connection's goroutines and protocol callbacks to finish.
+	// connCloseTimeout bounds graceful close. Recording also requires a
+	// final join after cancellation to keep one writer per recording.
 	connCloseTimeout = 10 * time.Second
 
 	maxAutoReconnectDelay = 60 * time.Second
@@ -76,6 +74,8 @@ const (
 type ChainSync struct {
 	plugin.Base
 	statusUpdateFunc   StatusUpdateFunc
+	recorder           *Recorder
+	kafkaRecording     *kafkaRecording
 	blockfetchDoneChan chan struct{}
 	kupoEndpoint       *url.URL
 	// connMu guards oConn. The connection is installed by setupConnection,
@@ -179,6 +179,16 @@ func (c *ChainSync) start(ctx context.Context) error {
 	if err := validateResolvers(c.blockfrostURL, c.kupoUrl); err != nil {
 		return err
 	}
+	if c.kafkaRecording != nil {
+		rec, err := c.kafkaRecording.open(ctx)
+		if err != nil {
+			return err
+		}
+		c.recorder = rec
+	}
+	if c.recorder != nil && (c.stateStore != nil || c.openStateStore != nil || len(c.intersectPoints) > 0) {
+		return errors.New("recording cannot use a separate cursor or explicit intersect point")
+	}
 	if err := c.ensureStateStore(); err != nil {
 		return err
 	}
@@ -235,7 +245,7 @@ func (c *ChainSync) shutdownHooks(ctx context.Context) plugin.ShutdownHooks {
 				}
 				c.stateStore = nil
 			}
-			return err
+			return errors.Join(err, c.closeRecording())
 		},
 	}
 }
@@ -280,7 +290,15 @@ func (c *ChainSync) closeConn(ctx context.Context) error {
 		connCloseTimeout,
 	)
 	defer cancel()
-	return conn.Close(closeCtx)
+	err := conn.Close(closeCtx)
+	if err != nil && c.recorder != nil {
+		// A timed-out Close leaves protocol callbacks running. Cancel the
+		// publisher and join those callbacks before a reconnect can read
+		// the cursor or shutdown can release the recording store.
+		c.Fail(fmt.Errorf("closing recording connection: %w", err))
+		return errors.Join(err, conn.Close(context.WithoutCancel(ctx)))
+	}
+	return err
 }
 
 func (c *ChainSync) setupConnection(ctx context.Context) error {
@@ -396,17 +414,28 @@ func (c *ChainSync) connect(ctx context.Context) (<-chan error, error) {
 		conn.BlockFetch().Client.Start()
 	}
 	c.pendingBlockPoints = make([]ocommon.Point, 0)
-	if c.intersectTip {
-		tip, err := conn.ChainSync().Client.GetCurrentTip()
-		if err != nil {
-			return nil, err
-		}
-		c.intersectPoints = []ocommon.Point{tip.Point}
-	}
-	if err := conn.ChainSync().Client.Sync(c.intersectPoints); err != nil {
+	if err := c.syncFromCursor(ctx, conn.ChainSync().Client); err != nil {
 		return nil, err
 	}
 	return conn.ErrorChan(), nil
+}
+
+func (c *ChainSync) syncFromCursor(ctx context.Context, client *ochainsync.Client) error {
+	points := c.intersectPoints
+	if c.recorder != nil {
+		point, err := c.recorder.begin(ctx, c.networkMagic, client.GetCurrentTip)
+		if err != nil {
+			return err
+		}
+		points = []ocommon.Point{point}
+	} else if c.intersectTip {
+		tip, err := client.GetCurrentTip()
+		if err != nil {
+			return err
+		}
+		points = []ocommon.Point{tip.Point}
+	}
+	return client.Sync(points)
 }
 
 // superviseConnection owns the node connection for the life of a run. It
@@ -515,7 +544,7 @@ func (c *ChainSync) reconnect(
 		default:
 		}
 		// Set the intersect points from the cursor cache
-		if len(c.cursorCache) > 0 {
+		if c.recorder == nil && len(c.cursorCache) > 0 {
 			c.intersectPoints = c.cursorCache[:]
 		}
 		connErrChan, err := c.connect(ctx)
@@ -544,12 +573,16 @@ func (c *ChainSync) handleRollBackward(
 	tip ochainsync.Tip,
 ) error {
 	c.lastTip = tip
-	evt := event.New(
-		event.TypeRollback,
-		time.Now(),
-		nil,
-		event.NewRollbackEvent(point),
-	)
+	now := time.Now()
+	if c.recorder != nil {
+		now = now.UTC()
+	}
+	evt := rollbackEvent(point, now)
+	if c.recorder != nil {
+		if err := c.record(Record{Kind: RecordRollback, Point: point, UnixNano: evt.Timestamp.UnixNano()}); err != nil {
+			return err
+		}
+	}
 	// Remove rolled-back events from buffer
 	if len(c.delayBuffer) > 0 {
 		// We iterate backwards to avoid the issues with deleting from a list while iterating over it
@@ -593,120 +626,52 @@ func (c *ChainSync) handleRollForward(
 ) error {
 	c.lastTip = tip
 	var block ledger.Block
-	tmpEvents := make([]event.Event, 0, 20)
 	switch v := blockData.(type) {
 	case ledger.Block:
 		block = v
 	case ledger.BlockHeader:
-		c.pendingBlockPoints = append(
-			c.pendingBlockPoints,
-			ocommon.Point{
-				Hash: v.Hash().Bytes(),
-				Slot: v.SlotNumber(),
-			},
-		)
-		// Don't fetch block unless we hit the batch size or are close to tip
-		if v.SlotNumber() < (tip.Point.Slot-10000) && len(c.pendingBlockPoints) < blockBatchSize {
-			return nil
+		point := ocommon.NewPoint(v.SlotNumber(), v.Hash().Bytes())
+		if c.recorder == nil {
+			c.pendingBlockPoints = append(c.pendingBlockPoints, point)
+			if v.SlotNumber() < (tip.Point.Slot-10000) && len(c.pendingBlockPoints) < blockBatchSize {
+				return nil
+			}
 		}
-		// Request pending block range
-		c.blockfetchDoneChan = make(chan struct{})
 		// This callback runs on a connection goroutine, so the connection
 		// can be taken by Stop underneath it.
 		conn := c.conn()
 		if conn == nil {
 			return errors.New("chainsync: connection closed during block fetch")
 		}
+		if c.recorder != nil {
+			// A batch-done callback can also signal a failed batch. Require
+			// the requested block before accepting a pipelined rollback.
+			fetched, err := conn.BlockFetch().Client.GetBlock(point)
+			if err != nil {
+				return fmt.Errorf("fetch recording block at slot %d: %w", point.Slot, err)
+			}
+			block = fetched
+			break
+		}
+		// Request pending block range
+		c.blockfetchDoneChan = make(chan struct{})
 		if err := conn.BlockFetch().Client.GetBlockRange(c.pendingBlockPoints[0], c.pendingBlockPoints[len(c.pendingBlockPoints)-1]); err != nil {
 			return err
 		}
 		c.pendingBlockPoints = make([]ocommon.Point, 0)
 		// Wait for block-fetch to finish
-		<-c.blockfetchDoneChan
-		return nil
+		select {
+		case <-c.blockfetchDoneChan:
+			return nil
+		case <-c.Context().Done():
+			return c.Context().Err()
+		}
 	default:
 		return errors.New("unknown type")
 	}
-	blockEvt := event.New(
-		event.TypeBlock,
-		time.Now(),
-		event.NewBlockHeaderContext(block.Header(), c.networkMagic),
-		event.NewBlockEvent(block, c.includeCbor),
-	)
-	tmpEvents = append(tmpEvents, blockEvt)
-	for t, transaction := range block.Transactions() {
-		resolvedInputs, err := resolveTransactionInputs(transaction, c)
-		if err != nil {
-			slog.Error(
-				"failed to resolve transaction inputs, emitting without resolved inputs",
-				"err",
-				err,
-			)
-			resolvedInputs = nil
-		}
-		if t < 0 || t > math.MaxUint32 {
-			return errors.New("invalid number of transactions")
-		}
-		txEvt := event.New(
-			event.TypeTransaction,
-			time.Now(),
-			event.NewTransactionContext(
-				block,
-				transaction,
-				uint32(t),
-				c.networkMagic,
-			),
-			event.NewTransactionEvent(
-				block,
-				transaction,
-				c.includeCbor,
-				resolvedInputs,
-			),
-		)
-		tmpEvents = append(tmpEvents, txEvt)
-		// Emit governance event if transaction contains governance data
-		if event.HasGovernanceData(transaction) {
-			govEvt := event.New(
-				event.TypeGovernance,
-				time.Now(),
-				event.NewGovernanceContext(
-					block,
-					transaction,
-					//nolint:gosec // t is bounds-checked above
-					uint32(t),
-					c.networkMagic,
-				),
-				event.NewGovernanceEvent(
-					block,
-					transaction,
-					c.includeCbor,
-				),
-			)
-			tmpEvents = append(tmpEvents, govEvt)
-		}
-		// Emit DRep certificate events
-		if drepCerts := event.ExtractDRepCertificates(transaction); len(
-			drepCerts,
-		) > 0 {
-			drepCtx := event.NewGovernanceContext(
-				block,
-				transaction,
-				//nolint:gosec // t is bounds-checked above
-				uint32(t),
-				c.networkMagic,
-			)
-			for _, cert := range drepCerts {
-				if evtType, ok := event.DRepEventType(cert.CertificateType); ok {
-					drepEvt := event.New(
-						evtType,
-						time.Now(),
-						drepCtx,
-						event.NewDRepCertificateEvent(block, cert),
-					)
-					tmpEvents = append(tmpEvents, drepEvt)
-				}
-			}
-		}
+	tmpEvents, err := c.liveBlockEvents(blockType, block)
+	if err != nil {
+		return err
 	}
 	updateTip := ochainsync.Tip{
 		Point: ocommon.Point{
@@ -763,87 +728,9 @@ func (c *ChainSync) handleBlockFetchBlock(
 	blockType uint,
 	block ledger.Block,
 ) error {
-	events := make([]event.Event, 0, 20)
-	blockEvt := event.New(
-		event.TypeBlock,
-		time.Now(),
-		event.NewBlockContext(block, c.networkMagic),
-		event.NewBlockEvent(block, c.includeCbor),
-	)
-	events = append(events, blockEvt)
-	for t, transaction := range block.Transactions() {
-		resolvedInputs, err := resolveTransactionInputs(transaction, c)
-		if err != nil {
-			slog.Error(
-				"failed to resolve transaction inputs, emitting without resolved inputs",
-				"err",
-				err,
-			)
-			resolvedInputs = nil
-		}
-		if t < 0 || t > math.MaxUint32 {
-			return errors.New("invalid number of transactions")
-		}
-		txEvt := event.New(
-			event.TypeTransaction,
-			time.Now(),
-			event.NewTransactionContext(
-				block,
-				transaction,
-				uint32(t),
-				c.networkMagic,
-			),
-			event.NewTransactionEvent(
-				block,
-				transaction,
-				c.includeCbor,
-				resolvedInputs,
-			),
-		)
-		events = append(events, txEvt)
-		// Emit governance event if transaction contains governance data
-		if event.HasGovernanceData(transaction) {
-			govEvt := event.New(
-				event.TypeGovernance,
-				time.Now(),
-				event.NewGovernanceContext(
-					block,
-					transaction,
-					//nolint:gosec // t is bounds-checked above
-					uint32(t),
-					c.networkMagic,
-				),
-				event.NewGovernanceEvent(
-					block,
-					transaction,
-					c.includeCbor,
-				),
-			)
-			events = append(events, govEvt)
-		}
-		// Emit DRep certificate events
-		if drepCerts := event.ExtractDRepCertificates(transaction); len(
-			drepCerts,
-		) > 0 {
-			drepCtx := event.NewGovernanceContext(
-				block,
-				transaction,
-				//nolint:gosec // t is bounds-checked above
-				uint32(t),
-				c.networkMagic,
-			)
-			for _, cert := range drepCerts {
-				if evtType, ok := event.DRepEventType(cert.CertificateType); ok {
-					drepEvt := event.New(
-						evtType,
-						time.Now(),
-						drepCtx,
-						event.NewDRepCertificateEvent(block, cert),
-					)
-					events = append(events, drepEvt)
-				}
-			}
-		}
+	events, err := c.liveBlockEvents(blockType, block)
+	if err != nil {
+		return err
 	}
 	for _, evt := range events {
 		if !c.Emit(evt) {
