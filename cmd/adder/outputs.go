@@ -23,6 +23,7 @@ func configureNamedOutputs(pipe *pipeline.Pipeline, outputs []config.NamedOutput
 	}
 	names := make(map[string]bool, len(outputs))
 	routes := make(map[string]bool)
+	telegramTokens := make(map[string]bool)
 	destinations := make([]destination, len(outputs))
 	for i, out := range outputs {
 		if strings.TrimSpace(out.Name) == "" || strings.TrimSpace(out.Name) != out.Name || names[out.Name] {
@@ -38,6 +39,14 @@ func configureNamedOutputs(pipe *pipeline.Pipeline, outputs []config.NamedOutput
 		sink, err := plugin.GetPlugin(plugin.PluginTypeOutput, out.Plugin, out.Options)
 		if err != nil {
 			return fmt.Errorf("output %q: %w", out.Name, err)
+		}
+		// Each poller consumes updates for the whole bot, even across chats.
+		if out.Plugin == "telegram" {
+			token, _ := out.Options["bot-token"].(string)
+			if telegramTokens[token] {
+				return fmt.Errorf("output %q: duplicate Telegram bot-token", out.Name)
+			}
+			telegramTokens[token] = true
 		}
 		if _, ok := sink.(api.APIRouteRegistrar); ok {
 			if routes[out.Plugin] {
