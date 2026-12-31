@@ -60,8 +60,8 @@ their own events, see [Go subscriptions](subscriptions.md).
 
 In the legacy single-output configuration, the CLI uses a narrower subset of that capability:
 
-- **Exactly one input**: the plugin named by `--input` / `INPUT` (`chainsync`, `mempool`, or `utxorpc`).
-- **Every registered filter**: `cardano` then `event`, in registration order.
+- **Exactly one input**: the plugin named by `--input` / `INPUT` (`chainsync`, `mempool`, `utxorpc`, or `kafka`).
+- **Filters**: `cardano` then `event` for channel inputs. Broker inputs use per-output rules so they can distinguish a verified miss from pending processing.
 - **Exactly one output**: the plugin named by `--output` / `OUTPUT` (`log`, `webhook`, `telegram`, `push`, `notify`, or `notify-json`). The default is `log`.
 - **API observer**: a best-effort copy of events after filtering.
 

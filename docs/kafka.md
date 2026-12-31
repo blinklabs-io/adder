@@ -46,3 +46,59 @@ an output error. The package test uses franz-go's [in-process Kafka protocol bro
 to inspect the produce request, topic ID, key, JSON value, and `acks=-1`.
 
 See [two independent applications](broker-consumers.md) for a shared transaction and rollback feed.
+
+## Consuming published events
+
+For an independent worker, configure a Kafka input with its own consumer
+group. The producer must select `transactions,rollbacks` for this JSON feed.
+
+```yaml
+input: kafka
+plugins:
+  input:
+    kafka:
+      brokers: 127.0.0.1:9092
+      topic: adder.live
+      group: reports
+outputs:
+  - name: audit
+    plugin: log
+    options: {format: json, path: reports.jsonl}
+    filters:
+      - type: input.transaction
+      - type: input.rollback
+```
+
+Use `tls`, `username` and `password` as on the output. A group with no
+prior offsets starts at the earliest retained record. An expired committed
+offset, malformed record, unsupported event type or handler failure stops
+consumption. Inspect the reported partition and offset before restarting.
+
+If the broker no longer recognizes a member or its group generation,
+the consumer reports the error and rejoins automatically. This can also
+happen at commit time. A rejected commit may cause redelivery after the
+rejoin. Authorization failures and a fenced static identity still stop
+the input. Go callers can monitor `ErrorChan` for diagnostics and
+`Failed` for terminal failures.
+
+The input disables auto-commit. It processes up to 64 records in fetch
+order and commits the next offsets synchronously after the batch succeeds.
+A verified non-match needs no delivery. A failed batch may be redelivered,
+including earlier successful work. Make handlers idempotent and bound their
+runtime so the consumer can rejoin the group during a rebalance.
+
+Each commit attempt has a two-second deadline. While the consumer owns
+the batch, it reports timeouts and temporary coordinator errors and retries
+the same offsets with backoff capped at one second. Retrying a commit does
+not rerun handlers. A waiting rebalance interrupts retries. The group can
+redeliver uncommitted work after it reassigns partitions.
+
+Stopping cancels pending work and further retries. A fully processed batch
+can finish its commit within the two-second deadline. If the commit fails
+during shutdown, the consumer logs a warning and the batch may be delivered
+again.
+
+For Go applications, construct `input/kafka.New` with a `Config` and call
+`SetDeliveryHandler(dispatcher.Handle)` before `StartContext`. Check
+`Failed` and `Failure`, then call `Stop` to join the reader. In a pipeline,
+use a [confirming output](subscriptions.md#sources-that-require-acknowledgement).

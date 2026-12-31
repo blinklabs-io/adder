@@ -5,18 +5,15 @@ package kafka
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/blinklabs-io/adder/event"
+	"github.com/blinklabs-io/adder/internal/kafkaconfig"
 	"github.com/blinklabs-io/adder/internal/logging"
 	"github.com/blinklabs-io/adder/plugin"
 	"github.com/twmb/franz-go/pkg/kgo"
-	"github.com/twmb/franz-go/pkg/sasl/plain"
 )
 
 const operationTimeout = 10 * time.Second
@@ -78,58 +75,22 @@ func (o *Output) StartContext(ctx context.Context) error {
 	return o.StartRun(ctx, plugin.BaseConfig{HasInput: true}, o.start, plugin.ShutdownHooks{AfterWait: o.close})
 }
 
-func validateBrokers(brokers []string) error {
-	if len(brokers) == 0 {
-		return errors.New("brokers must contain at least one host:port")
-	}
-	for i, broker := range brokers {
-		if err := plugin.ValidateHostPort(broker); err != nil {
-			return fmt.Errorf("brokers entry %d: %w", i+1, err)
-		}
-	}
-	return nil
-}
-
-func validateTopic(topic string) error {
-	if topic == "" || len(topic) > 249 || topic == "." || topic == ".." || strings.Trim(topic, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") != "" {
-		return errors.New("topic must be 1-249 ASCII letters, digits, dots, underscores, or hyphens, excluding dot-only names")
-	}
-	return nil
-}
-
 func (o *Output) validate() error {
-	if err := validateBrokers(o.brokers); err != nil {
-		return err
-	}
-	if err := validateTopic(o.topic); err != nil {
-		return err
-	}
-	if (o.username == "") != (o.password == "") {
-		return errors.New("username and password must both be set for SASL PLAIN")
-	}
-	if o.username != "" && !o.tls {
-		return errors.New("tls must be enabled for SASL PLAIN credentials")
-	}
-	return nil
+	return kafkaconfig.Validate(o.brokers, o.topic, o.username, o.password, o.tls)
 }
 
 func (o *Output) start(ctx context.Context) error {
 	if err := o.validate(); err != nil {
 		return err
 	}
-	opts := []kgo.Opt{
-		kgo.WithContext(ctx), kgo.SeedBrokers(o.brokers...),
+	opts := kafkaconfig.Options(o.brokers, o.username, o.password, o.tls)
+	opts = append(opts,
+		kgo.WithContext(ctx),
 		kgo.DefaultProduceTopic(o.topic), kgo.RequiredAcks(kgo.AllISRAcks()),
 		kgo.ProducerBatchCompression(kgo.NoCompression()),
 		kgo.MaxBufferedRecords(1), kgo.RecordDeliveryTimeout(o.timeout),
 		kgo.AllowIdempotentProduceCancellation(),
-	}
-	if o.tls {
-		opts = append(opts, kgo.DialTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12}))
-	}
-	if o.username != "" {
-		opts = append(opts, kgo.SASL(plain.Auth{User: o.username, Pass: o.password}.AsMechanism()))
-	}
+	)
 	client, err := kgo.NewClient(opts...)
 	if err != nil {
 		return fmt.Errorf("configure Kafka producer: %w", err)
