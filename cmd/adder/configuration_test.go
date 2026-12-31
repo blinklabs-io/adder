@@ -77,6 +77,18 @@ func TestRegisteredFactories(t *testing.T) {
 	}
 }
 
+func TestRegisteredBrokerInputs(t *testing.T) {
+	for name, options := range map[string]map[string]any{
+		"kafka": {"group": "reports"},
+	} {
+		source, err := plugin.GetPlugin(plugin.PluginTypeInput, name, options)
+		if err != nil {
+			t.Fatalf("CLI cannot construct %s input: %v", name, err)
+		}
+		require.Implements(t, (*plugin.AcknowledgingInput)(nil), source)
+	}
+}
+
 func TestFactoryErrorsAreDescriptive(t *testing.T) {
 	for _, tt := range []struct {
 		kind    plugin.PluginType
