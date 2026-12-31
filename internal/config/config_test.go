@@ -351,6 +351,28 @@ func TestStrictYAMLAndAtomicFailure(t *testing.T) {
 	}
 }
 
+func TestNamedOutputDiagnosticLevel(t *testing.T) {
+	const outputs = "outputs: [{name: events, plugin: log}]\n"
+	for _, tc := range []struct{ name, yaml, want, wantErr string }{
+		{"omitted", outputs, "", ""},
+		{"debug", outputs + "diagnostic_level: debug", "debug", ""},
+		{"invalid", outputs + "diagnostic_level: verbose", "", "level must be"},
+		{"null", outputs + "diagnostic_level: null", "", "level must be"},
+		{"single output", "output: log\ndiagnostic_level: warn", "", "requires outputs"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := New()
+			err := unmarshalConfigYAML([]byte(tc.yaml), cfg)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.DiagnosticLevel)
+		})
+	}
+}
+
 func TestLoadMigratesLegacyLoggingLevel(t *testing.T) {
 	clearConfigEnv(t)
 	dir := t.TempDir()

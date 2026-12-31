@@ -10,11 +10,14 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/blinklabs-io/adder/event"
 	"github.com/blinklabs-io/adder/internal/kafkaconfig"
+	"github.com/blinklabs-io/adder/internal/logging"
 	"github.com/blinklabs-io/adder/plugin"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -69,12 +72,19 @@ func (i *Input) start(ctx context.Context) error {
 	// Keep the client alive briefly after poll cancellation so a healthy
 	// coordinator can reassign partitions without waiting for session expiry.
 	clientCtx, stopClient := context.WithCancel(context.WithoutCancel(ctx))
+	rebalance := make(chan struct{}, 1)
 	cfg := i.cfg
 	opts := kafkaconfig.Options(cfg.Brokers, cfg.Username, cfg.Password, cfg.TLS)
 	opts = append(opts,
 		kgo.WithContext(clientCtx),
 		kgo.ConsumerGroup(cfg.Group), kgo.ConsumeTopics(cfg.Topic),
 		kgo.DisableAutoCommit(), kgo.BlockRebalanceOnPoll(),
+		kgo.OnPartitionsCallbackBlocked(func(context.Context, *kgo.Client) {
+			select {
+			case rebalance <- struct{}{}:
+			default:
+			}
+		}),
 		kgo.ConsumeStartOffset(kgo.NewOffset().AtStart()), kgo.ConsumeResetOffset(kgo.NoResetOffset()),
 	)
 	client, err := kgo.NewClient(opts...)
@@ -90,14 +100,14 @@ func (i *Input) start(ctx context.Context) error {
 		return fmt.Errorf("connect Kafka consumer: %w", err)
 	}
 	i.Go(func() {
-		if err := i.consume(ctx, client); err != nil && ctx.Err() == nil {
+		if err := i.consume(ctx, client, rebalance); err != nil && ctx.Err() == nil {
 			i.Fail(err)
 		}
 		client.AllowRebalance()
 		leave, cancel := context.WithTimeout(clientCtx, time.Second)
 		defer cancel()
 		if err := client.LeaveGroupContext(leave); err != nil {
-			i.TrySendError(fmt.Errorf("leave Kafka consumer group: %w", err))
+			i.diagnostic(fmt.Errorf("leave Kafka consumer group: %w", err))
 		}
 		// In-flight JoinGroup and SyncGroup use the client context even
 		// after the leave deadline. Interrupt them before Close joins them.
@@ -107,13 +117,67 @@ func (i *Input) start(ctx context.Context) error {
 	return nil
 }
 
-func (i *Input) consume(ctx context.Context, client *kgo.Client) error {
-	for ctx.Err() == nil {
-		fetches := client.PollRecords(ctx, 64)
-		if err := fetches.Err(); err != nil {
-			return fmt.Errorf("fetch Kafka events: %w", err)
+func (i *Input) diagnostic(err error) {
+	// The pipeline stops forwarding diagnostics before it joins inputs.
+	// Keep shutdown failures visible even if the channel still has room.
+	if i.TrySendError(err) && i.Context().Err() == nil {
+		return
+	}
+	logger := i.Logger()
+	if logger == nil {
+		logger = logging.GetLogger().With("plugin", "input.kafka")
+	}
+	logger.Warn("Kafka consumer diagnostic", "error", err)
+}
+
+func recoverableSession(err error) bool {
+	session, ok := errors.AsType[*kgo.ErrGroupSession](err)
+	return ok && (needsRejoin(session.Err) || retryableGroupError(session.Err))
+}
+
+// Let franz-go rejoin with a fresh membership instead of retrying a stale request.
+func needsRejoin(err error) bool {
+	brokerErr, _ := errors.AsType[*kerr.Error](err)
+	switch brokerErr {
+	case kerr.UnknownMemberID, kerr.IllegalGeneration, kerr.RebalanceInProgress,
+		kerr.MemberIDRequired, kerr.FencedMemberEpoch, kerr.StaleMemberEpoch:
+		return true
+	}
+	return false
+}
+
+func retryableGroupError(cause error) bool {
+	if brokerErr, ok := errors.AsType[*kerr.Error](cause); ok {
+		return brokerErr.Retriable
+	}
+	return errors.Is(cause, context.DeadlineExceeded) || kgo.IsRetryableBrokerErr(cause) ||
+		errors.Is(cause, syscall.ECONNREFUSED) ||
+		errors.Is(cause, syscall.EHOSTUNREACH) || errors.Is(cause, syscall.ENETUNREACH)
+}
+
+func (i *Input) polledRecords(fetches kgo.Fetches) ([]*kgo.Record, error) {
+	// Session notifications can share a poll with records or fatal errors.
+	for _, failure := range fetches.Errors() {
+		if !recoverableSession(failure.Err) {
+			return nil, fmt.Errorf("fetch Kafka events: %w", failure.Err)
 		}
-		records := fetches.Records()
+		i.diagnostic(fmt.Errorf("rejoining Kafka consumer group: %w", failure.Err))
+	}
+	return fetches.Records(), nil
+}
+
+func (i *Input) consume(ctx context.Context, client *kgo.Client, rebalance <-chan struct{}) error {
+	for ctx.Err() == nil {
+		// Discard a notification left over from the previous poll.
+		select {
+		case <-rebalance:
+		default:
+		}
+		fetches := client.PollRecords(ctx, 64)
+		records, err := i.polledRecords(fetches)
+		if err != nil {
+			return err
+		}
 		for _, r := range records {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -122,19 +186,48 @@ func (i *Input) consume(ctx context.Context, client *kgo.Client) error {
 				return fmt.Errorf("processing Kafka partition %d offset %d: %w", r.Partition, r.Offset, err)
 			}
 		}
-		// One synchronous commit per bounded batch. If anything failed, replay
-		// the uncommitted prefix rather than skipping an unfinished occurrence.
 		if len(records) > 0 {
-			commit, cancel := context.WithTimeout(ctx, 10*time.Second)
-			err := client.CommitRecords(commit, records...)
-			cancel()
-			if err != nil {
-				return fmt.Errorf("commit Kafka offsets: %w", err)
+			if err := i.commitBatch(ctx, client, records, rebalance); err != nil {
+				return err
 			}
 		}
 		client.AllowRebalance()
 	}
 	return ctx.Err()
+}
+
+// Retry only while this poll holds the partitions. A queued rebalance
+// must be allowed to proceed before we accept another batch.
+func (i *Input) commitBatch(ctx context.Context, client *kgo.Client, records []*kgo.Record, rebalance <-chan struct{}) error {
+	for delay := 100 * time.Millisecond; ; delay = min(delay*2, time.Second) {
+		// Stop cancels polling but gives a completed batch one bounded attempt.
+		commit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		err := client.CommitRecords(commit, records...)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		// franz-go refuses offsets fetched from a deleted and recreated topic.
+		retry := !errors.Is(err, kerr.UnknownTopicID) && retryableGroupError(err)
+		err = fmt.Errorf("commit Kafka offsets: %w", err)
+		if ctx.Err() == nil && !retry && !needsRejoin(err) {
+			return err
+		}
+		i.diagnostic(err)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !retry {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-rebalance:
+			return nil
+		case <-time.After(delay):
+		}
+	}
 }
 
 func (i *Input) process(ctx context.Context, r *kgo.Record) error {

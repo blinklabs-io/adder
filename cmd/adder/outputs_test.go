@@ -15,6 +15,27 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestNamedTelegramOutputs(t *testing.T) {
+	const token = "123:fake-secret"
+	telegram := func(name, chat, token string) config.NamedOutput {
+		return config.NamedOutput{
+			Name:    name,
+			Plugin:  "telegram",
+			Options: map[string]any{"bot-token": token, "chat-id": chat},
+		}
+	}
+	configure := func(secondToken string) error {
+		return configureNamedOutputs(pipeline.New(), []config.NamedOutput{
+			telegram("reports", "100", token),
+			telegram("alerts", "200", secondToken),
+		}, "chainsync", nil)
+	}
+	require.NoError(t, configure("456:other-secret"))
+	err := configure(token)
+	require.ErrorContains(t, err, "duplicate Telegram bot-token")
+	require.NotContains(t, err.Error(), "fake-secret")
+}
+
 func TestNamedOutputValidation(t *testing.T) {
 	credentials := filepath.Join(t.TempDir(), "test.json")
 	require.NoError(t, os.WriteFile(credentials, []byte(`{"project_id":"test"}`), 0o600))
