@@ -49,9 +49,12 @@ their resources. The host retains ownership of its event source.
 
 ## Sources that require acknowledgement
 
-A Go caller can supply `dispatcher.Handle` directly as the delivery handler
-of a broker input. In a pipeline the source implements
-`plugin.AcknowledgingInput`. It takes the place of the usual input channel.
+To use the dispatcher directly, provide your own broker input and pass
+`dispatcher.Handle` as its delivery handler. Acknowledge the event only
+when the handler returns nil.
+
+To use a broker input in a pipeline, implement `plugin.AcknowledgingInput`
+on the source. The delivery handler takes the place of the input channel.
 The pipeline requires one such source and at least one confirming sink.
 Use per-output rules. An asynchronous shared filter cannot report a verified
 miss back to the source.
