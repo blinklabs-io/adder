@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"strconv"
 	"strings"
 	"time"
@@ -189,16 +190,55 @@ func decodePublishedInputs(data json.RawMessage) ([]ledger.TransactionInput, err
 	return result, nil
 }
 
+// An absent nameHex must not become a match for a valid empty asset name.
+type publishedAsset struct {
+	PolicyID *common.Blake2b224 `json:"policyId"`
+	NameHex  *string            `json:"nameHex"`
+	Amount   string             `json:"amount"`
+}
+
+func decodePublishedAssets(entries []publishedAsset) (*common.MultiAsset[common.MultiAssetTypeOutput], error) {
+	if entries == nil {
+		return nil, nil
+	}
+	values := make(map[common.Blake2b224]map[cbor.ByteString]common.MultiAssetTypeOutput)
+	for i, entry := range entries {
+		if entry.PolicyID == nil || entry.NameHex == nil {
+			return nil, fmt.Errorf("asset %d requires policyId and nameHex", i)
+		}
+		name, err := hex.DecodeString(*entry.NameHex)
+		if err != nil {
+			return nil, fmt.Errorf("asset %d nameHex: %w", i, err)
+		}
+		amount, err := strconv.ParseUint(entry.Amount, 10, 64)
+		if err != nil || amount == 0 {
+			return nil, fmt.Errorf("asset %d requires a positive uint64 quantity", i)
+		}
+		assets := values[*entry.PolicyID]
+		if assets == nil {
+			assets = make(map[cbor.ByteString]common.MultiAssetTypeOutput)
+			values[*entry.PolicyID] = assets
+		}
+		key := cbor.NewByteString(name)
+		if _, exists := assets[key]; exists {
+			return nil, fmt.Errorf("asset %d repeats a policy and name", i)
+		}
+		assets[key] = new(big.Int).SetUint64(amount)
+	}
+	result := common.NewMultiAsset(values)
+	return &result, nil
+}
+
 func decodePublishedOutputs(data json.RawMessage) ([]ledger.TransactionOutput, error) {
 	if data == nil {
 		return nil, nil
 	}
 	var outputs []struct {
-		Address   *common.Address                                 `json:"address"`
-		Amount    *uint64                                         `json:"amount"`
-		Assets    *common.MultiAsset[common.MultiAssetTypeOutput] `json:"assets"`
-		Datum     *common.Datum                                   `json:"datum"`
-		DatumHash *common.Blake2b256                              `json:"datumHash"`
+		Address   *common.Address    `json:"address"`
+		Amount    *uint64            `json:"amount"`
+		Assets    []publishedAsset   `json:"assets"`
+		Datum     *common.Datum      `json:"datum"`
+		DatumHash *common.Blake2b256 `json:"datumHash"`
 	}
 	if err := json.Unmarshal(data, &outputs); err != nil {
 		return nil, err
@@ -211,14 +251,13 @@ func decodePublishedOutputs(data json.RawMessage) ([]ledger.TransactionOutput, e
 		if out.Address == nil || out.Amount == nil {
 			return nil, fmt.Errorf("output %d requires address and amount", i)
 		}
-		if out.Assets != nil {
-			if err := out.Assets.ValidateOutputQuantities(); err != nil {
-				return nil, fmt.Errorf("output %d assets: %w", i, err)
-			}
+		assets, err := decodePublishedAssets(out.Assets)
+		if err != nil {
+			return nil, fmt.Errorf("output %d assets: %w", i, err)
 		}
 		decoded := &babbage.BabbageTransactionOutput{
 			OutputAddress: *out.Address,
-			OutputAmount:  mary.MaryTransactionOutputValue{Amount: *out.Amount, Assets: out.Assets},
+			OutputAmount:  mary.MaryTransactionOutputValue{Amount: *out.Amount, Assets: assets},
 		}
 		if out.Datum != nil || out.DatumHash != nil {
 			if out.Datum != nil && out.DatumHash != nil {

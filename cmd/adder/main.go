@@ -15,6 +15,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -150,7 +151,7 @@ func run(cmd *cobra.Command) error {
 	if err != nil {
 		return err
 	}
-	level, err := logging.ParseLevel(logOptions.String("level"))
+	level, err := logging.ParseLevel(cmp.Or(cfg.DiagnosticLevel, logOptions.String("level")))
 	if err != nil {
 		return fmt.Errorf("output.log: %w", err)
 	}

@@ -107,6 +107,77 @@ func TestDecodePublishedTransaction(t *testing.T) {
 	}
 }
 
+func decodeAssetRecord(entries ...string) (event.Event, error) {
+	const record = `{
+		"timestamp":"2026-01-02T03:04:05Z","type":"input.transaction",
+		"payload":{"blockHash":"","fee":1,"inputs":[],"outputs":[{
+			"address":"addr_test1wq5yehcpw4e3r32rltrww40e6ezdckr9v9l0ehptsxeynlg630pts",
+			"amount":1,"assets":[%s]
+		}]}
+	}`
+	return event.DecodePublished([]byte(fmt.Sprintf(record, strings.Join(entries, ","))))
+}
+
+func TestPublishedAssetName(t *testing.T) {
+	policy := bytes.Repeat([]byte{0xab}, 28)
+	for _, tc := range []struct {
+		name, field string
+		valid       bool
+	}{
+		{"missing", "", false},
+		{"null", `,"nameHex":null`, false},
+		{"empty", `,"nameHex":""`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := fmt.Sprintf(`{"policyId":"%x","amount":"1"%s}`, policy, tc.field)
+			got, err := decodeAssetRecord(entry)
+			if !tc.valid {
+				require.ErrorContains(t, err, "nameHex")
+				require.Zero(t, got)
+				return
+			}
+			require.NoError(t, err)
+			// An explicitly empty asset name has a valid fingerprint.
+			match, err := cardano.Compile(event.TypeTransaction, cardano.Criteria{
+				AssetFingerprints: []string{ledger.NewAssetFingerprint(policy, nil).String()},
+			})
+			require.NoError(t, err)
+			require.True(t, match.Match(got))
+		})
+	}
+}
+
+func TestPublishedAssetQuantities(t *testing.T) {
+	const asset = `{"policyId":"%s","nameHex":"%s","amount":"%s"}`
+	first, second := common.Blake2b224{1}, common.Blake2b224{2}
+	one := fmt.Sprintf(asset, first, "ff", "18446744073709551615")
+	two := fmt.Sprintf(asset, first, "00", "2")
+	three := fmt.Sprintf(asset, second, "ff", "3")
+	got, err := decodeAssetRecord(one, two, three)
+	require.NoError(t, err)
+	out := got.Payload.(event.TransactionEvent).Outputs
+	require.Len(t, out, 1)
+	assets := out[0].Assets()
+	require.NotNil(t, assets)
+	require.Equal(t, 2, assets.PolicyCount())
+	require.Equal(t, new(big.Int).SetUint64(math.MaxUint64), assets.Asset(first, []byte{0xff}))
+	require.Equal(t, big.NewInt(2), assets.Asset(first, []byte{0}))
+	require.Equal(t, big.NewInt(3), assets.Asset(second, []byte{0xff}))
+
+	for _, tc := range []struct{ name, entry, problem string }{
+		{"duplicate", fmt.Sprintf(asset, first, "FF", "2"), "repeats"},
+		{"invalid hex", fmt.Sprintf(asset, first, "zz", "2"), "nameHex"},
+		{"zero", fmt.Sprintf(asset, first, "01", "0"), "quantity"},
+		{"overflow", fmt.Sprintf(asset, first, "01", "18446744073709551616"), "quantity"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := decodeAssetRecord(one, tc.entry)
+			require.ErrorContains(t, err, tc.problem)
+			require.Zero(t, got)
+		})
+	}
+}
+
 func TestDecodePublishedConsumerFeed(t *testing.T) {
 	const watched = "addr_test1qz2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzer3jcu5d8ps7zex2k2xt3uqxgjqnnj83ws8lhrn648jjxtwq2ytjqp"
 	const other = "addr_test1wq5yehcpw4e3r32rltrww40e6ezdckr9v9l0ehptsxeynlg630pts"
@@ -257,6 +328,7 @@ func TestDecodePublishedRejectsMissingData(t *testing.T) {
 		{"missing cert type", event.TypeTransaction, add(`"certificates":[{}]`), "certType"},
 		{"unsupported cert", event.TypeTransaction, add(`"certificates":[{"CertType":999}]`), "certType"},
 		{"invalid credential", event.TypeTransaction, add(`"certificates":[{"CertType":2,"StakeCredential":{}}]`), "credential"},
+		{"missing delegation credential", event.TypeTransaction, add(`"certificates":[{"CertType":2,"PoolKeyHash":"` + strings.Repeat("ab", 28) + `"}]`), "missing stake credential"},
 		{"invalid DRep", event.TypeTransaction, add(`"certificates":[{"CertType":9,"Drep":{"Type":1,"Credential":"AQI="}}]`), "DRep credential"},
 		{"invalid anchor", event.TypeTransaction, add(`"certificates":[{"CertType":18,"Anchor":{"DataHash":[1]}}]`), "anchor hash"},
 		{"invalid margin", event.TypeTransaction, add(`"certificates":[{"certType":3,"margin":"2/1"}]`), "pool margin"},
@@ -291,6 +363,39 @@ func TestPublishedOutputDatums(t *testing.T) {
 		again, err := json.Marshal(got)
 		require.NoError(t, err)
 		require.JSONEq(t, string(wire), string(again))
+	}
+}
+
+func TestPublishedCertificateRequiredNumbers(t *testing.T) {
+	drep := common.Drep{Type: common.DrepTypeAbstain}
+	for _, tc := range []struct {
+		field string
+		cert  ledger.Certificate
+	}{
+		{"Epoch", &common.PoolRetirementCertificate{CertType: 4}},
+		{"Amount", &common.RegistrationCertificate{CertType: 7}},
+		{"Amount", &common.DeregistrationCertificate{CertType: 8}},
+		{"Amount", &common.StakeRegistrationDelegationCertificate{CertType: 11}},
+		{"Amount", &common.VoteRegistrationDelegationCertificate{CertType: 12, Drep: drep}},
+		{"Amount", &common.StakeVoteRegistrationDelegationCertificate{CertType: 13, Drep: drep}},
+		{"Amount", &common.RegistrationDrepCertificate{CertType: 16}},
+		{"Amount", &common.DeregistrationDrepCertificate{CertType: 17}},
+	} {
+		t.Run(fmt.Sprintf("%s_%d", tc.field, tc.cert.Type()), func(t *testing.T) {
+			wire, err := json.Marshal(event.New(event.TypeTransaction, time.Now(), nil, event.TransactionEvent{
+				Certificates: []ledger.Certificate{tc.cert},
+			}))
+			require.NoError(t, err)
+			key := `,"` + tc.field + `":`
+			require.Contains(t, string(wire), key+"0")
+			_, err = event.DecodePublished(wire)
+			require.NoError(t, err)
+			for _, replacement := range []string{"", key + "null"} {
+				incomplete := bytes.Replace(wire, []byte(key+"0"), []byte(replacement), 1)
+				_, err := event.DecodePublished(incomplete)
+				require.ErrorContains(t, err, "missing "+tc.field)
+			}
+		})
 	}
 }
 

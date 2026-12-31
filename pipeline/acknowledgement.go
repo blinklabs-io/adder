@@ -49,6 +49,10 @@ func (p *Pipeline) configureAcknowledgements() (bool, error) {
 				if !p.outputRules[i].Match(e) {
 					continue
 				}
+				// A match may finish after the source canceled delivery.
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if err := handle(ctx, e); err != nil {
 					return fmt.Errorf("output[%d]: %w", i, err)
 				}
