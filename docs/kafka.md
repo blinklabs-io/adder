@@ -87,10 +87,16 @@ A verified non-match needs no delivery. A failed batch may be redelivered,
 including earlier successful work. Make handlers idempotent and bound their
 runtime so the consumer can rejoin the group during a rebalance.
 
-Each synchronous commit has a two-second deadline. Stopping cancels
-pending work but lets a fully processed batch finish committing within
-that deadline. If the commit fails during shutdown, the consumer logs a
-warning and the batch may be delivered again.
+Each commit attempt has a two-second deadline. While the consumer owns
+the batch, it reports timeouts and temporary coordinator errors and retries
+the same offsets with backoff capped at one second. Retrying a commit does
+not rerun handlers. A waiting rebalance interrupts retries. The group can
+redeliver uncommitted work after it reassigns partitions.
+
+Stopping cancels pending work and further retries. A fully processed batch
+can finish its commit within the two-second deadline. If the commit fails
+during shutdown, the consumer logs a warning and the batch may be delivered
+again.
 
 For Go applications, construct `input/kafka.New` with a `Config` and call
 `SetDeliveryHandler(dispatcher.Handle)` before `StartContext`. Check

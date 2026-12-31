@@ -20,7 +20,6 @@ import (
 	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
-	"github.com/twmb/franz-go/pkg/kversion"
 )
 
 func TestKafkaSessionErrors(t *testing.T) {
@@ -36,6 +35,8 @@ func TestKafkaSessionErrors(t *testing.T) {
 		{"fenced epoch", kerr.FencedMemberEpoch, true},
 		{"stale epoch", kerr.StaleMemberEpoch, true},
 		{"coordinator", kerr.NotCoordinator, true},
+		{"loading", kerr.CoordinatorLoadInProgress, true},
+		{"timeout", context.DeadlineExceeded, true},
 		{"connection closed", io.ErrUnexpectedEOF, true},
 		{"broker restarting", &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}, true},
 		{"authorization", kerr.GroupAuthorizationFailed, false},
@@ -89,8 +90,10 @@ func TestKafkaSessionRecovery(t *testing.T) {
 		{"heartbeat", kmsg.Heartbeat, kerr.UnknownMemberID, true},
 		{"commit unknown member", kmsg.OffsetCommit, kerr.UnknownMemberID, true},
 		{"commit stale generation", kmsg.OffsetCommit, kerr.IllegalGeneration, true},
+		{"commit during rebalance", kmsg.OffsetCommit, kerr.RebalanceInProgress, true},
 		{"commit unauthorized", kmsg.OffsetCommit, kerr.GroupAuthorizationFailed, false},
 		{"commit fenced", kmsg.OffsetCommit, kerr.FencedInstanceID, false},
+		{"commit recreated topic", kmsg.OffsetCommit, kerr.UnknownTopicID, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkKafkaSession(t, tc.key, tc.cause, tc.rejoin)
@@ -100,14 +103,7 @@ func TestKafkaSessionRecovery(t *testing.T) {
 
 func checkKafkaSession(t *testing.T, key kmsg.Key, cause *kerr.Error, recoverable bool) {
 	t.Helper()
-	const topic = "session-recovery"
-	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, topic))
-	require.NoError(t, err)
-	t.Cleanup(cluster.Close)
-	cfg := Config{Brokers: cluster.ListenAddrs(), Topic: topic, Group: "reports"}
-	client, err := kgo.NewClient(kgo.SeedBrokers(cfg.Brokers...), kgo.MaxVersions(kversion.V3_7_0()), kgo.DefaultProduceTopic(topic))
-	require.NoError(t, err)
-	t.Cleanup(client.Close)
+	cfg, client, cluster := newGroupBroker(t)
 	in, err := New(cfg)
 	require.NoError(t, err)
 	delivered := make(chan event.Event, 1)
@@ -154,6 +150,10 @@ func checkKafkaSession(t *testing.T, key kmsg.Key, cause *kerr.Error, recoverabl
 		require.NoError(t, in.Failure(), "lost membership must not terminate the consumer")
 	case <-ctx.Done():
 		t.Fatal("no group session diagnostic")
+	}
+	if cause == kerr.RebalanceInProgress {
+		// The coordinator also reports an ongoing rebalance on the next heartbeat.
+		cluster.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.Heartbeat}, Err: cause})
 	}
 	require.NoError(t, rejoin.Wait(ctx, 1))
 	const body = `{"type":"input.transaction","timestamp":"2026-01-01T00:00:00Z","payload":{"blockHash":"","inputs":[],"outputs":[],"fee":93}}`
