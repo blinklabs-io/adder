@@ -9,6 +9,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +22,8 @@ import (
 )
 
 func TestInputConfiguration(t *testing.T) {
+	secret := t.Name()
+	userInfo := url.UserPassword(secret, secret).String()
 	for name, cfg := range map[string]map[string]any{
 		"missing queue": nil,
 		"blank queue":   {"queue": " "},
@@ -27,14 +31,20 @@ func TestInputConfiguration(t *testing.T) {
 		"unlimited":     {"queue": "events", "prefetch": 0},
 		"negative":      {"queue": "events", "prefetch": -1},
 		"overflow":      {"queue": "events", "prefetch": 65536},
-		"wrong scheme":  {"queue": "events", "url": "http://secret:secret@example.invalid/"},
-		"invalid port":  {"queue": "events", "url": "amqp://secret:secret@example.invalid:65536/"},
+		"wrong scheme":  {"queue": "events", "url": "http://" + userInfo + "@example.invalid/"},
+		"invalid port":  {"queue": "events", "url": "amqp://" + userInfo + "@example.invalid:65536/"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := plugin.GetPlugin(plugin.PluginTypeInput, "rabbitmq", cfg)
 			require.Error(t, err)
-			require.NotContains(t, err.Error(), "secret")
+			require.NotContains(t, err.Error(), secret)
 		})
+	}
+	_, err := plugin.GetPlugin(plugin.PluginTypeInput, "rabbitmq", map[string]any{
+		"queue": strings.Repeat("x", 255), "prefetch": 65535,
+	})
+	if err != nil {
+		t.Fatalf("legal AMQP queue or prefetch maximum rejected: %v", err)
 	}
 	p, err := plugin.GetPlugin(plugin.PluginTypeInput, "rabbitmq", map[string]any{"queue": "events"})
 	require.NoError(t, err)
@@ -73,7 +83,7 @@ func TestStopInterruptsAMQPHandshake(t *testing.T) {
 		t.Fatal("Stop did not interrupt handshake")
 	}
 	require.ErrorIs(t, <-started, context.Canceled)
-	require.Nil(t, r.Failure())
+	require.NoError(t, r.Failure())
 }
 
 type acknowledger struct {
@@ -109,8 +119,10 @@ func rollback(slot uint64) event.Event {
 }
 
 func TestDeliveryDisposition(t *testing.T) {
-	valid, err := json.Marshal(rollback(42))
-	require.NoError(t, err)
+	valid := []byte(`{
+		"type":"input.rollback","timestamp":"1970-01-01T00:01:40Z",
+		"payload":{"slotNumber":42,"blockHash":"` + strings.Repeat("ab", 32) + `"}
+	}`)
 	retry := errors.New("handler failed")
 	lost := errors.New("channel closed")
 	for _, tc := range []struct {
@@ -144,8 +156,12 @@ func TestDeliveryDisposition(t *testing.T) {
 			require.NoError(t, r.StartRun(ctx, plugin.BaseConfig{}, func(context.Context) error { return nil }, plugin.ShutdownHooks{}))
 			defer func() { require.NoError(t, r.Stop()) }()
 			err := r.handle(ctx, amqp.Delivery{Acknowledger: a, DeliveryTag: 42, Body: tc.body})
-			require.ErrorIs(t, err, tc.wantErr)
-			require.Equal(t, tc.want, a.calls)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("%s: delivery returned %v, want %v", tc.name, err, tc.wantErr)
+			}
+			if !slices.Equal(a.calls, tc.want) {
+				t.Fatalf("%s: delivery actions %v, want %v", tc.name, a.calls, tc.want)
+			}
 			if tc.name == "malformed" {
 				select {
 				case err := <-r.ErrorChan():
