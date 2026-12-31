@@ -78,6 +78,7 @@ filters. This example runs two copies of the log plugin from one source.
 
 ```yaml
 input: chainsync
+diagnostic_level: warn
 outputs:
   - name: wallet
     plugin: log
@@ -103,7 +104,13 @@ feed, including events that none of the named outputs selected.
 Use unique names. Configure options inside each instance. Explicit legacy
 `output`, `logging`, global filter or output plugin settings (including
 environment variables and flags) conflict with this mode. Plugins with
-fixed HTTP routes can only register once. Managed mode has its own routing.
+fixed HTTP routes can only register once. Each Telegram output needs its own
+bot token because each instance polls for commands. Managed mode has its
+own routing.
+
+With named outputs, the top-level YAML setting `diagnostic_level` controls
+stderr diagnostics. It accepts `debug`, `info` (default), `warn` or `error`.
+Each log output's `options.level` controls only its event records.
 
 ### Optional managed routing
 
@@ -267,9 +274,10 @@ Explicit false, zero, and empty strings are preserved. Top-level `kupo_url` is a
 fallback only when an input's YAML omits `kupo-url`. Direct Go constructors use
 `WithKupoUrl`. Configuration reload does not reconfigure a running pipeline.
 
-`--output-log-level`, `OUTPUT_LOG_LEVEL`, and `plugins.output.log.level` set
-one logging threshold (default `info`). Event records are INFO-level;
-`warn`/`error` consume them without writing. Application diagnostics use the
+In single-output mode, `--output-log-level`, `OUTPUT_LOG_LEVEL` and
+`plugins.output.log.level` set one logging threshold (default `info`).
+Event records are logged at INFO, so `warn` and `error` consume them
+without writing. Application diagnostics use the
 same threshold on stderr, including with another output plugin. See the
 [log output documentation](../README.md#log-output-plugin) and
 [configuration migration guide](plugin-configuration-migration.md).

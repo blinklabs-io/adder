@@ -17,6 +17,24 @@ import (
 	cardanopb "github.com/utxorpc/go-codegen/utxorpc/v1beta/cardano"
 )
 
+func TestNamedOutputDiagnostics(t *testing.T) {
+	f := &fixture{release: make(chan struct{})}
+	p := launchAdder(t, f, settings{yaml: `diagnostic_level: error
+outputs:
+  - name: events
+    plugin: log
+    options: {format: json, level: debug}
+`})
+	p.healthy(t)
+	close(f.release)
+	want := []string{"input.block", "input.transaction", "input.governance", "input.rollback"}
+	p.waitOutput(t, "stdout.log", len(want))
+	// Error-only diagnostics suppress the startup message.
+	p.signalAndWait(t, syscall.SIGTERM)
+	checkJSON(t, p.read(t, "stdout.log"), want)
+	require.Empty(t, p.read(t, "stderr.log"))
+}
+
 func TestNamedOutputIntegration(t *testing.T) {
 	f := &fixture{release: make(chan struct{})}
 	var config strings.Builder
