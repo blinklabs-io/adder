@@ -148,6 +148,10 @@ func (p *Pipeline) StartContext(parent context.Context) error {
 	if err := p.validateTopology(); err != nil {
 		return err
 	}
+	confirmed, err := p.configureAcknowledgements()
+	if err != nil {
+		return err
+	}
 	for _, filter := range p.filters {
 		if observer, ok := filter.(interface{ SetPipelineDropObserver(func()) }); ok {
 			observer.SetPipelineDropObserver(p.metrics.filtered.Inc)
@@ -243,28 +247,32 @@ func (p *Pipeline) StartContext(parent context.Context) error {
 		}
 		destinations = append(destinations, destination{output.InputChan(), p.outputRules[idx]})
 	}
-	p.wg.Add(1)
-	go p.outputChanLoop(destinations)
+	if !confirmed {
+		p.wg.Add(1)
+		go p.outputChanLoop(destinations)
 
-	downstream := (chan<- event.Event)(p.outputChan)
-	for idx := len(p.filters) - 1; idx >= 0; idx-- {
-		filter := p.filters[idx]
-		if err := startPlugin(filter, plugin.PluginTypeFilter, idx); err != nil {
-			return rollback(err)
+		downstream := (chan<- event.Event)(p.outputChan)
+		for idx := len(p.filters) - 1; idx >= 0; idx-- {
+			filter := p.filters[idx]
+			if err := startPlugin(filter, plugin.PluginTypeFilter, idx); err != nil {
+				return rollback(err)
+			}
+			p.wg.Add(1)
+			go p.chanCopyLoop(filter.OutputChan(), downstream)
+			downstream = filter.InputChan()
 		}
 		p.wg.Add(1)
-		go p.chanCopyLoop(filter.OutputChan(), downstream)
-		downstream = filter.InputChan()
+		go p.chanCopyLoop(p.filterChan, downstream)
 	}
-	p.wg.Add(1)
-	go p.chanCopyLoop(p.filterChan, downstream)
 
 	for idx, input := range p.inputs {
 		if err := startPlugin(input, plugin.PluginTypeInput, idx); err != nil {
 			return rollback(err)
 		}
-		p.wg.Add(1)
-		go p.chanCopyLoop(input.OutputChan(), p.filterChan)
+		if !confirmed {
+			p.wg.Add(1)
+			go p.chanCopyLoop(input.OutputChan(), p.filterChan)
+		}
 	}
 
 	p.runningMu.Lock()
@@ -375,23 +383,27 @@ func (p *Pipeline) outputChanLoop(destinations []destination) {
 					return
 				}
 			}
-			completed := time.Now()
-			// Output-channel acceptance does not confirm external sink delivery.
-			p.metrics.processed.Inc()
-			if ingress := evt.PipelineIngressTime(); !ingress.IsZero() {
-				p.metrics.processing.Observe(completed.Sub(ingress).Seconds())
-			}
-			// Non-blocking send to observer (if registered)
-			p.observerMu.RLock()
-			obs := p.observer
-			p.observerMu.RUnlock()
-			if obs != nil {
-				select {
-				case obs <- evt:
-				default:
-					// observer full, drop event
-				}
-			}
+			p.processed(evt)
+		}
+	}
+}
+
+func (p *Pipeline) processed(evt event.Event) {
+	completed := time.Now()
+	// Ordinary output-channel acceptance does not confirm external sink delivery.
+	p.metrics.processed.Inc()
+	if ingress := evt.PipelineIngressTime(); !ingress.IsZero() {
+		p.metrics.processing.Observe(completed.Sub(ingress).Seconds())
+	}
+	// Non-blocking send to observer (if registered)
+	p.observerMu.RLock()
+	obs := p.observer
+	p.observerMu.RUnlock()
+	if obs != nil {
+		select {
+		case obs <- evt:
+		default:
+			// observer full, drop event
 		}
 	}
 }
