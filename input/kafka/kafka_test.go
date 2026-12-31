@@ -275,7 +275,19 @@ func TestKafkaStopUnavailableCoordinator(t *testing.T) {
 				return ctx.Err()
 			})
 			require.NoError(t, in.StartContext(t.Context()))
-			t.Cleanup(func() { require.NoError(t, in.Stop()) })
+			// Bound the wait itself so a stuck LeaveGroup or JoinGroup
+			// cannot block the test and its broker cleanup indefinitely.
+			defer func() {
+				stopped := make(chan error, 1)
+				go func() { stopped <- in.Stop() }()
+				select {
+				case err := <-stopped:
+					require.NoError(t, err)
+					require.NoError(t, in.Failure())
+				case <-time.After(4 * time.Second):
+					t.Fatalf("consumer did not stop while %s", stage)
+				}
+			}()
 			select {
 			case <-ready:
 			case <-in.Failed():
@@ -286,10 +298,6 @@ func TestKafkaStopUnavailableCoordinator(t *testing.T) {
 			if stage == "assigned" {
 				cluster.Close()
 			}
-			started := time.Now()
-			require.NoError(t, in.Stop())
-			require.Less(t, time.Since(started), 4*time.Second)
-			require.NoError(t, in.Failure())
 		})
 	}
 }
