@@ -74,11 +74,21 @@ prior offsets starts at the earliest retained record. An expired committed
 offset, malformed record, unsupported event type or handler failure stops
 consumption. Inspect the reported partition and offset before restarting.
 
+If the broker forgets a group member, the consumer reports the session
+error and rejoins automatically. Authorization and configuration failures
+still stop the input. Go callers can monitor `ErrorChan` for diagnostics
+and `Failed` for terminal failures.
+
 The input disables auto-commit. It processes up to 64 records in fetch
 order and commits the next offsets synchronously after the batch succeeds.
 A verified non-match needs no delivery. A failed batch may be redelivered,
 including earlier successful work. Make handlers idempotent and bound their
 runtime so the consumer can rejoin the group during a rebalance.
+
+Each synchronous commit has a two-second deadline. Stopping cancels
+pending work but lets a fully processed batch finish committing within
+that deadline. If the commit fails during shutdown, the consumer logs a
+warning and the batch may be delivered again.
 
 For Go applications, construct `input/kafka.New` with a `Config` and call
 `SetDeliveryHandler(dispatcher.Handle)` before `StartContext`. Check

@@ -10,11 +10,14 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/blinklabs-io/adder/event"
 	"github.com/blinklabs-io/adder/internal/kafkaconfig"
+	"github.com/blinklabs-io/adder/internal/logging"
 	"github.com/blinklabs-io/adder/plugin"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -97,7 +100,7 @@ func (i *Input) start(ctx context.Context) error {
 		leave, cancel := context.WithTimeout(clientCtx, time.Second)
 		defer cancel()
 		if err := client.LeaveGroupContext(leave); err != nil {
-			i.TrySendError(fmt.Errorf("leave Kafka consumer group: %w", err))
+			i.diagnostic(fmt.Errorf("leave Kafka consumer group: %w", err))
 		}
 		// In-flight JoinGroup and SyncGroup use the client context even
 		// after the leave deadline. Interrupt them before Close joins them.
@@ -107,13 +110,57 @@ func (i *Input) start(ctx context.Context) error {
 	return nil
 }
 
+func (i *Input) diagnostic(err error) {
+	// The pipeline stops forwarding diagnostics before it joins inputs.
+	// Keep shutdown failures visible even if the channel still has room.
+	if i.TrySendError(err) && i.Context().Err() == nil {
+		return
+	}
+	logger := i.Logger()
+	if logger == nil {
+		logger = logging.GetLogger().With("plugin", "input.kafka")
+	}
+	logger.Warn("Kafka consumer diagnostic", "error", err)
+}
+
+func recoverableSession(err error) bool {
+	session, ok := errors.AsType[*kgo.ErrGroupSession](err)
+	if !ok {
+		return false
+	}
+	cause := session.Err
+	// Retrying a stale request would fail, but franz-go rejoins the group
+	// with a fresh membership. Authorization and configuration errors stay fatal.
+	if brokerErr, ok := errors.AsType[*kerr.Error](cause); ok {
+		switch brokerErr {
+		case kerr.UnknownMemberID, kerr.IllegalGeneration, kerr.RebalanceInProgress,
+			kerr.MemberIDRequired, kerr.FencedMemberEpoch, kerr.StaleMemberEpoch:
+			return true
+		}
+		return brokerErr.Retriable
+	}
+	return kgo.IsRetryableBrokerErr(cause) || errors.Is(cause, syscall.ECONNREFUSED) ||
+		errors.Is(cause, syscall.EHOSTUNREACH) || errors.Is(cause, syscall.ENETUNREACH)
+}
+
+func (i *Input) polledRecords(fetches kgo.Fetches) ([]*kgo.Record, error) {
+	// Session notifications can share a poll with records or fatal errors.
+	for _, failure := range fetches.Errors() {
+		if !recoverableSession(failure.Err) {
+			return nil, fmt.Errorf("fetch Kafka events: %w", failure.Err)
+		}
+		i.diagnostic(fmt.Errorf("rejoining Kafka consumer group: %w", failure.Err))
+	}
+	return fetches.Records(), nil
+}
+
 func (i *Input) consume(ctx context.Context, client *kgo.Client) error {
 	for ctx.Err() == nil {
 		fetches := client.PollRecords(ctx, 64)
-		if err := fetches.Err(); err != nil {
-			return fmt.Errorf("fetch Kafka events: %w", err)
+		records, err := i.polledRecords(fetches)
+		if err != nil {
+			return err
 		}
-		records := fetches.Records()
 		for _, r := range records {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -122,14 +169,19 @@ func (i *Input) consume(ctx context.Context, client *kgo.Client) error {
 				return fmt.Errorf("processing Kafka partition %d offset %d: %w", r.Partition, r.Offset, err)
 			}
 		}
-		// One synchronous commit per bounded batch. If anything failed, replay
-		// the uncommitted prefix rather than skipping an unfinished occurrence.
 		if len(records) > 0 {
-			commit, cancel := context.WithTimeout(ctx, 10*time.Second)
+			// Stop cancels polling. Only a fully processed batch gets a
+			// bounded chance to commit before the client leaves the group.
+			commit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 			err := client.CommitRecords(commit, records...)
 			cancel()
 			if err != nil {
-				return fmt.Errorf("commit Kafka offsets: %w", err)
+				err = fmt.Errorf("commit Kafka offsets: %w", err)
+				if ctx.Err() != nil {
+					// Fail ignores errors after cancellation.
+					i.diagnostic(err)
+				}
+				return err
 			}
 		}
 		client.AllowRebalance()
