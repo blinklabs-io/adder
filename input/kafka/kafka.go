@@ -135,10 +135,10 @@ func (i *Input) start(ctx context.Context) error {
 			return err
 		}
 	}
-	// Subscribing initiates a group join immediately. A failed startup
-	// must never leave a member holding the partition until session expiry.
-	client.AddConsumeTopics(cfg.Topic)
 	i.Go(func() {
+		// Register the worker that closes the client before subscribing.
+		// An assignment callback can fail the run as soon as we join.
+		client.AddConsumeTopics(cfg.Topic)
 		if err := i.consume(ctx, client, rebalance); err != nil && ctx.Err() == nil {
 			i.Fail(err)
 		}

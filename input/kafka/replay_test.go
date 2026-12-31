@@ -26,7 +26,9 @@ import (
 	"github.com/blinklabs-io/gouroboros/protocol/blockfetch"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
 func recording(t *testing.T) (chainsync.Record, chainsync.Record, chainsync.Record) {
@@ -477,7 +479,10 @@ func replayFailure(t *testing.T, in *Input) error {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	require.NoError(t, in.StartContext(ctx))
+	// A fast assignment failure can also be reported during startup.
+	if err := in.StartContext(ctx); err != nil {
+		return err
+	}
 	defer func() { require.NoError(t, in.Stop()) }()
 	select {
 	case <-in.Failed():
@@ -497,4 +502,11 @@ func requireMarkerOnly(t *testing.T, client *kgo.Client, cfg Config) {
 	if offset != 1 {
 		t.Fatalf("expected only the marker committed after replay failed, next offset %d", offset)
 	}
+	req := kmsg.NewPtrDescribeGroupsRequest()
+	req.Groups = []string{cfg.Group}
+	resp, err := req.RequestWith(ctx, client)
+	require.NoError(t, err)
+	require.Len(t, resp.Groups, 1)
+	require.NoError(t, kerr.ErrorForCode(resp.Groups[0].ErrorCode))
+	require.Empty(t, resp.Groups[0].Members, "failed replay left a member in the group")
 }
