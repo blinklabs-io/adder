@@ -24,6 +24,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/protocol/blockfetch"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	mock "github.com/blinklabs-io/ouroboros-mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -91,9 +92,7 @@ func TestRecordingCapturesBeforeDelivery(t *testing.T) {
 			require.Equal(t, block.Hash().Bytes(), records[1].Point.Hash)
 			replay, err := records[1].Events()
 			require.NoError(t, err)
-			require.GreaterOrEqual(t, len(replay), 1+len(block.Transactions()))
-			require.Equal(t, event.TypeBlock, replay[0].Type)
-			require.Equal(t, event.TypeTransaction, replay[1].Type)
+			checkFixtureEvents(t, replay, block, recordingMagic, mode == "include-cbor")
 			if mode == "delayed" {
 				require.Empty(t, c.OutputChan())
 				require.Len(t, c.delayBuffer, 1)
@@ -115,6 +114,10 @@ func TestRecordingCapturesBeforeDelivery(t *testing.T) {
 			rollback, err := records[2].Events()
 			require.NoError(t, err)
 			require.Len(t, rollback, 1)
+			target := event.RollbackEvent{SlotNumber: p.Slot, BlockHash: hex.EncodeToString(p.Hash)}
+			if rollback[0].Payload != target {
+				t.Fatalf("rollback must restore the recorded point %v, got %v", target, rollback[0].Payload)
+			}
 			require.Len(t, c.OutputChan(), 1)
 			require.Equal(t, <-c.OutputChan(), rollback[0])
 			for i, record := range records {
@@ -124,6 +127,37 @@ func TestRecordingCapturesBeforeDelivery(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Live and replay use the same event builder. The fixture independently
+// establishes 25 transactions and a vote delegation in transaction 22.
+func checkFixtureEvents(t *testing.T, events []event.Event, block ledger.Block, magic uint32, includeCBOR bool) {
+	t.Helper()
+	if len(events) != 27 || events[24].Type != event.TypeGovernance {
+		t.Fatalf("expected a block, 25 transactions and governance after transaction 22, got %d events", len(events))
+	}
+	require.Equal(t, event.TypeBlock, events[0].Type)
+	payload := events[0].Payload.(event.BlockEvent)
+	if (includeCBOR && !bytes.Equal(payload.BlockCbor, block.Cbor())) || (!includeCBOR && len(payload.BlockCbor) != 0) {
+		t.Fatalf("unexpected block CBOR for include-cbor=%t", includeCBOR)
+	}
+	txs := block.Transactions()
+	require.Len(t, txs, 25)
+	for i, tx := range txs {
+		pos := i + 1
+		if i > 22 {
+			pos++
+		}
+		require.Equal(t, event.TypeTransaction, events[pos].Type)
+		ctx := events[pos].Context.(event.TransactionContext)
+		if int(ctx.TransactionIdx) != i || ctx.TransactionHash != tx.Hash().String() {
+			t.Fatalf("transaction %d has index %d and hash %s", i, ctx.TransactionIdx, ctx.TransactionHash)
+		}
+		require.Equal(t, magic, ctx.NetworkMagic)
+	}
+	gov := events[24].Context.(event.GovernanceContext)
+	require.Equal(t, uint32(22), gov.TransactionIdx)
+	require.Equal(t, txs[22].Hash().String(), gov.TransactionHash)
 }
 
 func TestRecordedInputs(t *testing.T) {
@@ -175,12 +209,14 @@ func TestBlockfrostInputsCapturedBeforeReplay(t *testing.T) {
 	require.True(t, tx.IsValid())
 	require.NotEmpty(t, tx.Inputs())
 	parents := make(map[string][]spentOutput)
-	for _, input := range tx.Inputs() {
-		id := input.Id().String()
-		parents[id] = append(parents[id], spentOutput{
-			Index: new(input.Index()), Address: testAddress,
-			Amount: []inputValue{{"lovelace", "2300000"}},
-		})
+	for _, transaction := range block.Transactions() {
+		for _, input := range transaction.Inputs() {
+			id := input.Id().String()
+			parents[id] = append(parents[id], spentOutput{
+				Index: new(input.Index()), Address: testAddress,
+				Amount: []inputValue{{"lovelace", "2300000"}},
+			})
+		}
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v0/txs/{hash}/utxos", func(w http.ResponseWriter, r *http.Request) {
@@ -191,21 +227,51 @@ func TestBlockfrostInputsCapturedBeforeReplay(t *testing.T) {
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
-	recorder, err := NewRecorder(newFakeStore(), "main", func(context.Context, []byte) error { return nil })
+	records := make([][]byte, 0, 2)
+	recorder, err := NewRecorder(newFakeStore(), "main", func(_ context.Context, raw []byte) error {
+		records = append(records, raw)
+		return nil
+	})
 	require.NoError(t, err)
-	source := New(WithBlockfrostURL(srv.URL+"/api/v0"), WithRecorder(recorder))
-	recorded := Record{
-		Version: RecordVersion, RecordingID: "main", Kind: RecordBlock, Sequence: 1,
-		Point: ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes()), BlockType: typ, BlockCBOR: block.Cbor(),
+	source := New(WithNetworkMagic(mock.MockNetworkMagic), WithBlockfrostURL(srv.URL+"/api/v0"), WithRecorder(recorder))
+	plugintest.StartBase(t, &source.Base, chainSyncBaseConfig())
+	defer func() { require.NoError(t, source.Stop()) }()
+	start := ochainsync.Tip{Point: ocommon.NewPoint(block.SlotNumber()-1, block.PrevHash().Bytes())}
+	tip := ochainsync.Tip{Point: ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes()), BlockNumber: block.BlockNumber()}
+	forward, err := mock.ChainSyncRollForwardNtC(typ, block.Cbor(), tip)
+	require.NoError(t, err)
+	recordingPeer(t, source, false, start, source.handleRollForward, mock.ChainSyncRequestNext(true), forward)
+	timeout := time.After(10 * time.Second)
+	var live event.TransactionEvent
+	for _, typ := range []string{event.TypeBlock, event.TypeTransaction} {
+		select {
+		case evt := <-source.OutputChan():
+			require.Equal(t, typ, evt.Type)
+			if typ == event.TypeTransaction {
+				live = evt.Payload.(event.TransactionEvent)
+			}
+		case <-source.Failed():
+			t.Fatal(source.Failure())
+		case <-timeout:
+			t.Fatalf("missing %s from the scripted peer", typ)
+		}
 	}
-	inputs, err := recorded.liveInputs(0, tx, source)
-	require.NoError(t, err)
-	require.Len(t, inputs, len(tx.Inputs()))
+	if len(live.ResolvedInputs) != len(tx.Inputs()) {
+		t.Fatalf("live ChainSync lost resolved inputs: got %d, want %d", len(live.ResolvedInputs), len(tx.Inputs()))
+	}
+	require.Equal(t, big.NewInt(2300000), live.ResolvedInputs[0].Amount())
 	srv.Close()
+	require.Len(t, records, 2)
+	recorded, err := DecodeRecord(records[1])
+	require.NoError(t, err)
 	events, err := recorded.Events()
 	require.NoError(t, err)
 	require.Greater(t, len(events), 1)
-	require.Equal(t, inputs, events[1].Payload.(event.TransactionEvent).ResolvedInputs)
+	replayed := events[1].Payload.(event.TransactionEvent).ResolvedInputs
+	if len(replayed) != len(live.ResolvedInputs) {
+		t.Fatalf("recording lost resolved inputs: replayed %d, live %d", len(replayed), len(live.ResolvedInputs))
+	}
+	require.Equal(t, live.ResolvedInputs, replayed)
 }
 
 func TestRecorderRejectsInvalidSources(t *testing.T) {
