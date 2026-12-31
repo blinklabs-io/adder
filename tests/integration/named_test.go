@@ -17,6 +17,35 @@ import (
 	cardanopb "github.com/utxorpc/go-codegen/utxorpc/v1beta/cardano"
 )
 
+func TestNamedOutputDiagnostics(t *testing.T) {
+	const config = `diagnostic_level: %s
+outputs:
+  - name: events
+    plugin: log
+    options: {format: json, level: debug}
+`
+	for _, level := range []string{"warn", "error"} {
+		t.Run(level, func(t *testing.T) {
+			f := &fixture{release: make(chan struct{})}
+			p := launchAdder(t, f, settings{yaml: fmt.Sprintf(config, level)},
+				"--input-utxorpc-intersect-point", "100."+strings.Repeat("01", 32))
+			p.healthy(t)
+			close(f.release)
+			want := []string{"input.block", "input.transaction", "input.governance", "input.rollback"}
+			p.waitOutput(t, "stdout.log", len(want))
+			p.signalAndWait(t, syscall.SIGTERM)
+			checkJSON(t, p.read(t, "stdout.log"), want)
+			diagnostics := p.read(t, "stderr.log")
+			if level == "warn" {
+				require.Contains(t, diagnostics, "intersect-point is set, overriding intersect-tip to false")
+				require.NotContains(t, diagnostics, "started utxorpc input")
+			} else {
+				require.Empty(t, diagnostics)
+			}
+		})
+	}
+}
+
 func TestNamedOutputIntegration(t *testing.T) {
 	f := &fixture{release: make(chan struct{})}
 	var config strings.Builder

@@ -65,6 +65,7 @@ type OutputFilter struct {
 
 type Config struct {
 	Outputs           []NamedOutput                        `yaml:"outputs,omitempty" ignored:"true"`
+	DiagnosticLevel   string                               `yaml:"diagnostic_level,omitempty" ignored:"true"`
 	ByronGenesis      ByronGenesisConfig                   `yaml:"byron_genesis"       envconfig:"BYRON_GENESIS"`
 	Plugin            map[string]map[string]map[string]any `yaml:"plugins"                                             ignored:"true"`
 	ConfigFile        string                               `yaml:"-"                                                   ignored:"true"`
@@ -251,6 +252,14 @@ func unmarshalConfigYAML(data []byte, cfg *Config) error {
 		}
 		if _, single := fields["output"]; single || legacyPresent || len(cfg.Plugin["output"]) > 0 || len(cfg.Plugin["filter"]) > 0 {
 			return errors.New("outputs conflicts with output, logging, plugins.output or plugins.filter")
+		}
+	}
+	if _, specified := fields["diagnostic_level"]; specified {
+		if cfg.Outputs == nil {
+			return errors.New("diagnostic_level requires outputs")
+		}
+		if _, err := logging.ParseLevel(cfg.DiagnosticLevel); err != nil {
+			return fmt.Errorf("diagnostic_level: %w", err)
 		}
 	}
 	if !legacyPresent {
