@@ -116,6 +116,7 @@ func init() {
 				{Name: "recording-id", Type: plugin.PluginOptionTypeString, DefaultValue: "", Description: "stable ID of the ChainSync recording"},
 				{Name: "recording-topic", Type: plugin.PluginOptionTypeString, DefaultValue: "", Description: "dedicated Kafka topic for full blocks and rollbacks"},
 				{Name: "recording-brokers", Type: plugin.PluginOptionTypeString, DefaultValue: "", Description: "comma-separated Kafka bootstrap host:port addresses"},
+				{Name: "recording-batch-max-bytes", Type: plugin.PluginOptionTypeInt, DefaultValue: defaultRecordingBatchBytes, Description: "maximum uncompressed Kafka batch size for a recording, in bytes"},
 				{Name: "recording-tls", Type: plugin.PluginOptionTypeBool, DefaultValue: false, Description: "use TLS for the Kafka recording producer"},
 				{
 					Name:         "state-path",

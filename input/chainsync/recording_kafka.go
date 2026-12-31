@@ -16,7 +16,10 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-const recordingTimeout = 10 * time.Second
+const (
+	recordingTimeout           = 10 * time.Second
+	defaultRecordingBatchBytes = 16 << 20
+)
 
 // KafkaPublisher returns an acknowledged publisher for NewRecorder. Use
 // a dedicated single-partition topic, a non-transactional client and all
@@ -52,6 +55,7 @@ func KafkaPublisher(client *kgo.Client, topic string) func(context.Context, []by
 type kafkaRecording struct {
 	brokers         []string
 	topic, id, path string
+	batchBytes      int32
 	tls             bool
 	client          *kgo.Client
 }
@@ -59,8 +63,13 @@ type kafkaRecording struct {
 func recordingOptions(values plugin.Options) (*kafkaRecording, error) {
 	id, topic, addresses := values.String("recording-id"), values.String("recording-topic"), values.String("recording-brokers")
 	useTLS := values.Bool("recording-tls")
-	if id == "" && topic == "" && addresses == "" && !useTLS {
+	batchBytes := values.Int("recording-batch-max-bytes")
+	if id == "" && topic == "" && addresses == "" && !useTLS && batchBytes == defaultRecordingBatchBytes {
 		return nil, nil
+	}
+	// Respect franz-go's minimum batch and default broker write limits.
+	if batchBytes < 512 || batchBytes > 100<<20 {
+		return nil, errors.New("recording-batch-max-bytes must be between 512 and 104857600")
 	}
 	brokers := plugin.SplitAndTrim(addresses)
 	if strings.TrimSpace(id) == "" || len(brokers) == 0 || topic == "" {
@@ -81,7 +90,10 @@ func recordingOptions(values plugin.Options) (*kafkaRecording, error) {
 	if !values.Bool("intersect-tip") || values.String("intersect-point") != "" {
 		return nil, errors.New("recording requires intersect-tip and no explicit intersect-point")
 	}
-	return &kafkaRecording{brokers: brokers, topic: topic, id: id, path: path, tls: useTLS}, nil
+	return &kafkaRecording{
+		brokers: brokers, topic: topic, id: id, path: path,
+		batchBytes: int32(batchBytes), tls: useTLS,
+	}, nil
 }
 
 func (cfg *kafkaRecording) open(ctx context.Context) (*Recorder, error) {
@@ -89,6 +101,7 @@ func (cfg *kafkaRecording) open(ctx context.Context) (*Recorder, error) {
 		kgo.WithContext(ctx),
 		kgo.SeedBrokers(cfg.brokers...),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
+		kgo.ProducerBatchMaxBytes(cfg.batchBytes),
 		kgo.RecordPartitioner(kgo.ManualPartitioner()),
 		kgo.AllowIdempotentProduceCancellation(),
 		kgo.RecordDeliveryTimeout(recordingTimeout),
