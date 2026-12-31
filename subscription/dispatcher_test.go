@@ -34,14 +34,11 @@ func TestHostDispatch(t *testing.T) {
 	)
 	require.NoError(t, err)
 	rules[0] = matches(func(event.Event) bool { return true })
-	source := make(chan event.Event, 1)
 	for _, name := range []string{"A", "B", "A"} {
-		source <- event.Event{Type: event.TypeTransaction, Payload: name}
-		_, err = d.Dispatch(t.Context(), <-source)
+		_, err = d.Dispatch(t.Context(), event.Event{Type: event.TypeTransaction, Payload: name})
 		require.NoError(t, err)
 	}
 	require.NoError(t, d.Shutdown(t.Context()))
-	source <- event.Event{}
 	require.Equal(t, []any{"A", "B", "A"}, reports)
 	require.Equal(t, []any{"A", "A"}, alerts)
 	require.ErrorIs(t, d.Handle(t.Context(), event.Event{}), subscription.ErrClosed)
@@ -170,12 +167,37 @@ func TestRequiredCompletion(t *testing.T) {
 	})
 }
 
+func TestReceiptFailures(t *testing.T) {
+	first, optional, last := errors.New("first"), errors.New("optional"), errors.New("last")
+	fails := func(err error) func(context.Context, event.Event) error {
+		return func(context.Context, event.Event) error { return err }
+	}
+	d, err := subscription.New(
+		subscription.Subscription{Name: "one", Handler: fails(first)},
+		subscription.Subscription{Name: "two", Handler: fails(optional), Optional: true},
+		subscription.Subscription{Name: "three", Handler: fails(last)},
+	)
+	require.NoError(t, err)
+	r, err := d.Dispatch(t.Context(), event.Event{})
+	require.NoError(t, err)
+	require.NoError(t, d.Shutdown(t.Context()))
+	require.Len(t, r, 3)
+	err = r.Wait(t.Context())
+	require.ErrorIs(t, err, first)
+	require.ErrorIs(t, err, last)
+	require.NotErrorIs(t, err, optional)
+	require.Equal(t, "two", r[1].Name)
+	require.ErrorIs(t, r[1].Wait(t.Context()), optional)
+}
+
 func TestConcurrentOccurrenceOrder(t *testing.T) {
 	var left, right []any
 	d, err := subscription.New(subscription.Subscription{Name: "one", Handler: collect(&left)}, subscription.Subscription{Name: "two", Handler: collect(&right)})
 	require.NoError(t, err)
 	var senders sync.WaitGroup
-	for i := range 100 {
+	want := make([]any, 100)
+	for i := range want {
+		want[i] = i
 		senders.Go(func() {
 			if err := d.Handle(t.Context(), event.Event{Payload: i}); err != nil {
 				t.Error(err)
@@ -184,7 +206,7 @@ func TestConcurrentOccurrenceOrder(t *testing.T) {
 	}
 	senders.Wait()
 	require.NoError(t, d.Shutdown(t.Context()))
-	require.Len(t, left, 100)
+	require.ElementsMatch(t, want, left)
 	require.Equal(t, left, right)
 }
 
@@ -199,8 +221,11 @@ func TestPartialAdmissionOutcome(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		unblock := make(chan struct{})
 		sink := func(context.Context, event.Event) error { <-unblock; return nil }
+		failure := errors.New("rejected")
+		both := subscription.Rules{matches(func(e event.Event) bool { return e.Type == "both" })}
 		d, err := subscription.New(
-			subscription.Subscription{Name: "first", Rules: subscription.Rules{matches(func(e event.Event) bool { return e.Type == "both" })}, Handler: sink},
+			subscription.Subscription{Name: "failed", Rules: both, Handler: func(context.Context, event.Event) error { return failure }},
+			subscription.Subscription{Name: "pending", Rules: both, Handler: sink},
 			subscription.Subscription{Name: "last", Handler: sink},
 		)
 		require.NoError(t, err)
@@ -218,6 +243,7 @@ func TestPartialAdmissionOutcome(t *testing.T) {
 		close(unblock)
 		require.NoError(t, d.Shutdown(t.Context()))
 		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorIs(t, err, failure)
 		require.ErrorIs(t, err, subscription.ErrUnknown)
 	})
 }
