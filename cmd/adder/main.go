@@ -51,9 +51,11 @@ var (
 transactions, rollbacks, and governance actions. It uses a plugin-based
 pipeline architecture with configurable inputs, filters, and outputs.
 
-Input plugins:  chainsync (default), mempool, utxorpc, kafka
-Output plugins: log (default), webhook, telegram, slack, push, notify, notify-json
-Use --output-log-level error for errors-only logging.
+Input plugins:  chainsync (default), mempool, utxorpc, kafka, rabbitmq
+Output plugins include log (default), kafka, rabbitmq, webhook, telegram, slack,
+push, notify and notify-json. Kafka and RabbitMQ inputs require confirming
+outputs. Use log at info or debug level with these inputs.
+Use --output-log-level error to suppress events on other log pipelines.
 Filters:        address, asset, policy, pool, drep, metadata label, event type
 
 Events are also available via the /events WebSocket/SSE API endpoint.`,

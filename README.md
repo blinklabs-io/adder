@@ -9,13 +9,15 @@ block and transaction that it sees.
 
 ## How it works
 
-Choose an input: `chainsync` reads a Cardano node over NtC or NtN, `mempool`
-polls the node's local transaction monitor, and `utxorpc` reads a FollowTip or
-WatchTx stream. The CLI selects one input and one output; the defaults are
-`chainsync` and `log`.
+The CLI selects one input. `chainsync` reads a Cardano node over NtC or NtN,
+`mempool` polls its local transaction monitor and `utxorpc` reads a FollowTip
+or WatchTx stream. The [Kafka](docs/kafka.md) and [RabbitMQ](docs/rabbitmq.md)
+inputs let [independent applications](docs/broker-consumers.md) consume events
+from a shared publisher.
 
-Events pass through the Cardano and event-type filters before reaching the
-selected output and API observer. Outputs apply backpressure; API delivery uses
+The defaults are `chainsync` and `log`. Use one output with shared filters
+or [named outputs](docs/architecture.md#named-standalone-outputs) with
+independent filters. Outputs apply backpressure. The API observer uses
 bounded buffers and can drop events when subscribers are slow.
 
 ![Adder event flow: input plugins, ordered filters, output plugins, and API subscribers](docs/diagrams/data-flow.svg)
@@ -598,7 +600,6 @@ The [library examples](https://docs.blinklabs.io/guides/adder/library-examples/o
 - [Filtering by stake pool](https://docs.blinklabs.io/guides/adder/library-examples/poolid-filter/)
 - [Filtering by address and native asset](https://docs.blinklabs.io/guides/adder/library-examples/event-address-filter/)
 - [Writing managed plugins](https://docs.blinklabs.io/guides/adder/library-examples/plugins/) with lifecycle tests
-
 
 ### Matching published events
 

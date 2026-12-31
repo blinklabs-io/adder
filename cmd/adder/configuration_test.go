@@ -62,6 +62,9 @@ func TestRegisteredFactories(t *testing.T) {
 					if kind == plugin.PluginTypeInput && entry.Name == "kafka" {
 						values = map[string]any{"group": "test"}
 					}
+					if kind == plugin.PluginTypeInput && entry.Name == "rabbitmq" {
+						values = map[string]any{"queue": "test"}
+					}
 					p, err := entry.New(values)
 					require.NoError(t, err)
 					require.NotNil(t, p)
@@ -79,7 +82,8 @@ func TestRegisteredFactories(t *testing.T) {
 
 func TestRegisteredBrokerInputs(t *testing.T) {
 	for name, options := range map[string]map[string]any{
-		"kafka": {"group": "reports"},
+		"kafka":    {"group": "reports"},
+		"rabbitmq": {"queue": "reports"},
 	} {
 		source, err := plugin.GetPlugin(plugin.PluginTypeInput, name, options)
 		if err != nil {
