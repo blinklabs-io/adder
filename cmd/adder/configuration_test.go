@@ -82,7 +82,8 @@ func TestRegisteredFactories(t *testing.T) {
 
 func TestRegisteredBrokerInputs(t *testing.T) {
 	for name, options := range map[string]map[string]any{
-		"kafka": {"group": "reports"},
+		"kafka":    {"group": "reports"},
+		"rabbitmq": {"queue": "reports"},
 	} {
 		source, err := plugin.GetPlugin(plugin.PluginTypeInput, name, options)
 		if err != nil {
