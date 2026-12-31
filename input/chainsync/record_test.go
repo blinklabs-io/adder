@@ -52,9 +52,18 @@ func TestRecordingCapturesBeforeDelivery(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			store := newFakeStore()
 			var records []Record
+			var c *ChainSync
 			rec, err := NewRecorder(store, "feed", func(_ context.Context, data []byte) error {
 				record, err := DecodeRecord(data)
 				require.NoError(t, err)
+				// Observe the live input at publication, before it emits or
+				// modifies the confirmation buffer for this operation.
+				require.Empty(t, c.OutputChan())
+				if mode == "delayed" && record.Kind == RecordRollback {
+					require.Len(t, c.delayBuffer, 1)
+				} else {
+					require.Empty(t, c.delayBuffer)
+				}
 				raw, ok, err := store.Get("chainsync-recording:feed")
 				require.NoError(t, err)
 				require.True(t, ok)
@@ -68,7 +77,7 @@ func TestRecordingCapturesBeforeDelivery(t *testing.T) {
 				return nil
 			})
 			require.NoError(t, err)
-			c := New(WithRecorder(rec), WithNetworkMagic(recordingMagic), WithIncludeCbor(mode == "include-cbor"))
+			c = New(WithRecorder(rec), WithNetworkMagic(recordingMagic), WithIncludeCbor(mode == "include-cbor"))
 			if mode == "delayed" {
 				c.delayConfirmations = 1
 			}

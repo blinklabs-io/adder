@@ -52,16 +52,17 @@ waits for acknowledgement before advancing. An uncertain publication stops
 the run. Restart with the same ID, store, network and destination to retry
 the pending bytes before requesting more blocks. If the recorded point is no
 longer on the chain, Adder reports the intersection failure and keeps the
-recorded point. Other outputs of the live pipeline retain their existing
-recovery behavior.
+recorded point.
+
+The recording cursor advances before live delivery. On restart, live
+outputs can miss events that were already recorded but still awaiting
+delivery or confirmations. Recover those events from the recording.
 
 ## Kafka publication
 
 Create a dedicated topic with **one partition** and compaction disabled.
 Retain the start marker and every operation for as long as new workers may
 need the full recording. Keep the same topic for the lifetime of a recording.
-Set the broker and client record-size limits to accommodate the largest
-block plus resolved inputs. A rejected publication remains pending.
 
 ```yaml
 input: chainsync
@@ -75,13 +76,26 @@ plugins:
       recording-id: mainnet-1
       recording-brokers: 127.0.0.1:9092
       recording-topic: adder.chain.mainnet-1
+      recording-batch-max-bytes: 16777216
 ```
 
-Supply all three recording settings and a persistent local SQLite file.
+Supply the recording ID, brokers, topic and a persistent local SQLite file.
 Here the state file holds the recording cursor in place of the ordinary
 event cursor. Use `recording-tls: true` for a TLS broker. A Go application can
 use `chainsync.KafkaPublisher(client, topic)` as the publish callback with its
 own authenticated franz-go client.
+
+The plugin limits each uncompressed producer batch to 16 MiB by default.
+Set `recording-batch-max-bytes` (512 to 104857600) to fit the full block,
+resolved inputs and Kafka framing. A custom Go producer can set
+`kgo.ProducerBatchMaxBytes`. Size the topic's
+[`max.message.bytes`](https://kafka.apache.org/42/configuration/topic-configs/#max.message.bytes)
+or its broker default `message.max.bytes` to allow the batch on the wire.
+Check any configured decompressed record limit too.
+
+If a publication exceeds a limit, the recorder stops with the exact bytes
+still pending. Raise the relevant limits and restart with the same state
+file, ID and topic to retry that record before reading more blocks.
 
 Each publication uses key `adder.chainsync` and requires `acks=all`. The
 publisher waits up to ten seconds for the broker. An unconfirmed publication

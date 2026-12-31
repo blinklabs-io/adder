@@ -233,19 +233,17 @@ func TestRabbitMQRedelivery(t *testing.T) {
 			}, 10*time.Second, 20*time.Millisecond)
 			deliveries, err := ch.Consume(q, "", false, false, false, false, nil)
 			require.NoError(t, err)
-			var recovered bool
+			type message struct {
+				body        string
+				redelivered bool
+			}
+			var got []message
 			for range 2 {
 				d := receive(t, deliveries)
-				if string(d.Body) == "next" {
-					require.False(t, d.Redelivered)
-				} else {
-					require.Equal(t, body, d.Body)
-					require.True(t, d.Redelivered)
-					recovered = true
-				}
+				got = append(got, message{string(d.Body), d.Redelivered})
 				require.NoError(t, d.Ack(false))
 			}
-			require.True(t, recovered)
+			require.ElementsMatch(t, []message{{string(body), true}, {"next", false}}, got)
 		})
 	}
 }

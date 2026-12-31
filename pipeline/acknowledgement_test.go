@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"testing/synctest"
 
@@ -44,11 +45,16 @@ func TestRequiredHandlers(t *testing.T) {
 		calls := 0
 		p.AddFilteredOutput(embedded.New(embedded.WithCallbackFunc(func(event.Event) error { calls++; return nil })), selectedTx{1})
 		p.AddFilteredOutput(embedded.New(embedded.WithContextCallbackFunc(func(ctx context.Context, e event.Event) error {
+			if e.Payload != 1 {
+				return errors.New("handler received an unmatched event")
+			}
 			<-gate
 			return failure
 		})), selectedTx{1})
 		require.NoError(t, p.Start())
 		defer func() { require.NoError(t, p.Stop()) }()
+		release := sync.OnceFunc(func() { close(gate) })
+		defer release()
 		require.NoError(t, in.handle(t.Context(), event.Event{Type: event.TypeTransaction, Payload: 2}))
 		require.Zero(t, calls)
 		result := make(chan error, 1)
@@ -56,12 +62,38 @@ func TestRequiredHandlers(t *testing.T) {
 		synctest.Wait()
 		require.Equal(t, 1, calls)
 		require.Empty(t, result)
-		close(gate)
+		release()
 		require.ErrorIs(t, <-result, failure)
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		require.ErrorIs(t, in.handle(ctx, event.Event{}), context.Canceled)
 	})
+}
+
+type cancelOnMatch struct{ cancel context.CancelFunc }
+
+func (m cancelOnMatch) Match(event.Event) bool {
+	m.cancel()
+	return true
+}
+
+func TestRequiredCancellationDuringMatch(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	in := &confirmingSource{}
+	p := New()
+	p.AddInput(in)
+	calls := 0
+	p.AddFilteredOutput(embedded.New(embedded.WithCallbackFunc(func(event.Event) error {
+		calls++
+		return nil
+	})), cancelOnMatch{cancel})
+	require.NoError(t, p.Start())
+	defer func() { require.NoError(t, p.Stop()) }()
+
+	err := in.handle(ctx, event.Event{Type: event.TypeTransaction})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, calls)
 }
 
 func TestRequiredIndependentRules(t *testing.T) {

@@ -4,10 +4,12 @@
 package chainsync
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +18,10 @@ import (
 
 	nodefixture "github.com/blinklabs-io/adder/internal/plugintest"
 	"github.com/blinklabs-io/adder/plugin"
+	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/ledger/common"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kfake"
@@ -66,6 +72,86 @@ func TestKafkaRecordingRecovery(t *testing.T) {
 	checkRecording(t, records)
 }
 
+func TestKafkaRecordingOversizedBlockRecovery(t *testing.T) {
+	blockType, block := recordingBlock(t)
+	// Give every input of the fixture's largest transaction the same
+	// compressible asset bundle. The producer limit applies before compression.
+	names := make(map[cbor.ByteString]common.MultiAssetTypeOutput)
+	for i := range 768 {
+		names[cbor.NewByteString([]byte(fmt.Sprintf("%032d", i)))] = big.NewInt(1)
+	}
+	assets := common.NewMultiAsset(map[common.Blake2b224]map[cbor.ByteString]common.MultiAssetTypeOutput{
+		common.NewBlake2b224([]byte("policy")): names,
+	})
+	addr, err := common.NewAddress(testAddress)
+	require.NoError(t, err)
+	resolved := make([]*ResolvedTransactionOutput, len(block.Transactions()[7].Inputs()))
+	for i := range resolved {
+		resolved[i] = &ResolvedTransactionOutput{AddressField: addr, AmountField: 2_000_000, AssetsField: &assets}
+	}
+	record := Record{
+		Kind: RecordBlock, Point: ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes()),
+		BlockType: blockType, BlockCBOR: block.Cbor(), ResolvedInputs: map[uint32][]*ResolvedTransactionOutput{7: resolved},
+	}
+	brokers, topic := newRecordingTopic(t)
+	path := filepath.Join(t.TempDir(), "feed.sqlite")
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	open := func(limit int) *ChainSync {
+		t.Helper()
+		c := mustConfiguredPlugin(t, map[string]any{
+			"recording-id": "feed", "recording-topic": topic, "recording-brokers": strings.Join(brokers, ","),
+			"state-path": path, "recording-batch-max-bytes": limit,
+		}).(*ChainSync)
+		rec, err := c.kafkaRecording.open(ctx)
+		require.NoError(t, err)
+		c.recorder = rec
+		t.Cleanup(func() { require.NoError(t, c.closeRecording()) })
+		return c
+	}
+	pending := func(rec *Recorder) []byte {
+		t.Helper()
+		raw, ok, err := rec.store.Get(rec.key())
+		require.NoError(t, err)
+		require.True(t, ok)
+		var saved recordingCursor
+		_, err = cbor.DecodeExact(raw, &saved)
+		require.NoError(t, err)
+		require.Equal(t, record.Point, saved.Point)
+		return saved.Pending
+	}
+	const limit = 1_000_012
+	first := open(limit)
+	_, err = first.recorder.begin(ctx, recordingMagic, func() (*ochainsync.Tip, error) {
+		return &ochainsync.Tip{Point: ocommon.NewPoint(block.SlotNumber()-1, block.PrevHash().Bytes())}, nil
+	})
+	require.NoError(t, err)
+	require.ErrorIs(t, first.recorder.append(ctx, record), kerr.MessageTooLarge)
+	want := pending(first.recorder)
+	require.Greater(t, len(want), limit)
+	require.NoError(t, first.closeRecording())
+
+	restarted := open(2 << 20)
+	point, err := restarted.recorder.begin(ctx, recordingMagic, func() (*ochainsync.Tip, error) {
+		return nil, errors.New("restart unexpectedly requested a new tip")
+	})
+	require.NoError(t, err)
+	require.Equal(t, record.Point, point)
+	require.Zero(t, len(pending(restarted.recorder)))
+	client, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{
+		topic: {0: kgo.NewOffset().At(1)},
+	}))
+	require.NoError(t, err)
+	defer client.Close()
+	fetches := client.PollRecords(ctx, 1)
+	require.NoError(t, fetches.Err())
+	require.Len(t, fetches.Records(), 1)
+	got := fetches.Records()[0]
+	if got.Offset != 1 || !bytes.Equal(want, got.Value) {
+		t.Fatalf("expected the %d pending bytes at offset 1, got %d bytes at offset %d", len(want), len(got.Value), got.Offset)
+	}
+}
+
 func createRecordingTopic(t *testing.T, brokers []string, topic string) {
 	t.Helper()
 	client, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
@@ -104,6 +190,8 @@ func TestKafkaRecordingConfiguration(t *testing.T) {
 		{"recording-id": ""},
 		{"recording-topic": "bad/topic"},
 		{"recording-brokers": "broker"},
+		{"recording-batch-max-bytes": 511},
+		{"recording-batch-max-bytes": 100<<20 + 1},
 		{"intersect-tip": false},
 		{"intersect-point": "1." + testHashA},
 		{"state-path": ""},
@@ -128,6 +216,13 @@ func TestKafkaRecordingConfiguration(t *testing.T) {
 	require.Nil(t, c.stateStore)
 	require.NotNil(t, c.kafkaRecording)
 	require.True(t, c.kafkaRecording.tls)
+	require.Equal(t, int32(16<<20), c.kafkaRecording.batchBytes)
+	for _, size := range []int{512, 100 << 20} {
+		cfg := maps.Clone(config)
+		cfg["recording-batch-max-bytes"] = size
+		source := mustConfiguredPlugin(t, cfg).(*ChainSync)
+		require.Equal(t, size, int(source.kafkaRecording.batchBytes))
+	}
 	brokers, topic := newRecordingTopic(t)
 	config["recording-brokers"] = strings.Join(brokers, ",")
 	config["recording-topic"] = topic

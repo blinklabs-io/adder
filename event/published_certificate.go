@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -39,7 +40,7 @@ func decodePublishedCertificate(data json.RawMessage) (ledger.Certificate, error
 		Anchor         *anchor                 `json:"Anchor"`
 		Pool           *common.PoolKeyHash     `json:"PoolKeyHash"`
 		Epoch          *uint64                 `json:"Epoch"`
-		Amount         uint64                  `json:"Amount"`
+		Amount         *uint64                 `json:"Amount"`
 	}
 	if err := json.Unmarshal(data, &w); err != nil {
 		return nil, err
@@ -93,6 +94,19 @@ func decodePublishedCertificate(data json.RawMessage) (ledger.Certificate, error
 			kind = common.CertificateTypePoolRetirement
 		}
 	}
+	var amount uint64
+	if slices.Contains([]common.CertificateType{
+		common.CertificateTypeRegistration, common.CertificateTypeDeregistration,
+		common.CertificateTypeStakeRegistrationDelegation,
+		common.CertificateTypeVoteRegistrationDelegation,
+		common.CertificateTypeStakeVoteRegistrationDelegation,
+		common.CertificateTypeRegistrationDrep, common.CertificateTypeDeregistrationDrep,
+	}, kind) {
+		if w.Amount == nil {
+			return nil, errors.New("missing Amount")
+		}
+		amount = *w.Amount
+	}
 	var cert ledger.Certificate
 	switch kind {
 	case common.CertificateTypeStakeRegistration:
@@ -115,6 +129,9 @@ func decodePublishedCertificate(data json.RawMessage) (ledger.Certificate, error
 		if w.Pool == nil {
 			return nil, errors.New("missing pool key hash")
 		}
+		if *w.Kind == common.CertificateTypeStakeDelegation && w.Stake == nil {
+			return nil, errors.New("missing stake credential")
+		}
 		c := &common.StakeDelegationCertificate{CertType: tag, PoolKeyHash: *w.Pool}
 		if w.Stake != nil {
 			value := cred(w.Stake)
@@ -126,6 +143,9 @@ func decodePublishedCertificate(data json.RawMessage) (ledger.Certificate, error
 	case common.CertificateTypePoolRetirement:
 		if w.Pool == nil {
 			return nil, errors.New("missing pool key hash")
+		}
+		if w.Epoch == nil {
+			return nil, errors.New("missing Epoch")
 		}
 		cert = &common.PoolRetirementCertificate{}
 	case common.CertificateTypeGenesisKeyDelegation:
@@ -139,7 +159,7 @@ func decodePublishedCertificate(data json.RawMessage) (ledger.Certificate, error
 		return &common.RegistrationCertificate{
 			CertType:        tag,
 			StakeCredential: cred(w.Stake),
-			Amount:          w.Amount,
+			Amount:          amount,
 		}, nil
 	case common.CertificateTypeDeregistration:
 		if w.Stake == nil {
@@ -148,7 +168,7 @@ func decodePublishedCertificate(data json.RawMessage) (ledger.Certificate, error
 		return &common.DeregistrationCertificate{
 			CertType:        tag,
 			StakeCredential: cred(w.Stake),
-			Amount:          w.Amount,
+			Amount:          amount,
 		}, nil
 	case common.CertificateTypeVoteDelegation:
 		if w.Stake == nil || w.DRep == nil {
@@ -177,7 +197,7 @@ func decodePublishedCertificate(data json.RawMessage) (ledger.Certificate, error
 			CertType:        tag,
 			StakeCredential: cred(w.Stake),
 			PoolKeyHash:     *w.Pool,
-			Amount:          w.Amount,
+			Amount:          amount,
 		}, nil
 	case common.CertificateTypeVoteRegistrationDelegation:
 		if w.Stake == nil || w.DRep == nil {
@@ -187,7 +207,7 @@ func decodePublishedCertificate(data json.RawMessage) (ledger.Certificate, error
 			CertType:        tag,
 			StakeCredential: cred(w.Stake),
 			Drep:            target,
-			Amount:          w.Amount,
+			Amount:          amount,
 		}, nil
 	case common.CertificateTypeStakeVoteRegistrationDelegation:
 		if w.Stake == nil || w.Pool == nil || w.DRep == nil {
@@ -198,7 +218,7 @@ func decodePublishedCertificate(data json.RawMessage) (ledger.Certificate, error
 			StakeCredential: cred(w.Stake),
 			Drep:            target,
 			PoolKeyHash:     *w.Pool,
-			Amount:          w.Amount,
+			Amount:          amount,
 		}, nil
 	case common.CertificateTypeAuthCommitteeHot:
 		if w.Cold == nil || w.Hot == nil {
@@ -225,7 +245,7 @@ func decodePublishedCertificate(data json.RawMessage) (ledger.Certificate, error
 		return &common.RegistrationDrepCertificate{
 			CertType:       tag,
 			DrepCredential: cred(w.DRepCredential),
-			Amount:         w.Amount,
+			Amount:         amount,
 			Anchor:         gov,
 		}, nil
 	case common.CertificateTypeDeregistrationDrep:
@@ -235,7 +255,7 @@ func decodePublishedCertificate(data json.RawMessage) (ledger.Certificate, error
 		return &common.DeregistrationDrepCertificate{
 			CertType:       tag,
 			DrepCredential: cred(w.DRepCredential),
-			Amount:         w.Amount,
+			Amount:         amount,
 		}, nil
 	case common.CertificateTypeUpdateDrep:
 		if w.DRepCredential == nil {
