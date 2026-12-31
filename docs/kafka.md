@@ -74,10 +74,12 @@ prior offsets starts at the earliest retained record. An expired committed
 offset, malformed record, unsupported event type or handler failure stops
 consumption. Inspect the reported partition and offset before restarting.
 
-If the broker forgets a group member, the consumer reports the session
-error and rejoins automatically. Authorization and configuration failures
-still stop the input. Go callers can monitor `ErrorChan` for diagnostics
-and `Failed` for terminal failures.
+If the broker no longer recognizes a member or its group generation,
+the consumer reports the error and rejoins automatically. This can also
+happen at commit time. A rejected commit may cause redelivery after the
+rejoin. Authorization failures and a fenced static identity still stop
+the input. Go callers can monitor `ErrorChan` for diagnostics and
+`Failed` for terminal failures.
 
 The input disables auto-commit. It processes up to 64 records in fetch
 order and commits the next offsets synchronously after the batch succeeds.

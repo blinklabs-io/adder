@@ -80,6 +80,26 @@ func TestKafkaMixedPoll(t *testing.T) {
 }
 
 func TestKafkaSessionRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		key    kmsg.Key
+		cause  *kerr.Error
+		rejoin bool
+	}{
+		{"heartbeat", kmsg.Heartbeat, kerr.UnknownMemberID, true},
+		{"commit unknown member", kmsg.OffsetCommit, kerr.UnknownMemberID, true},
+		{"commit stale generation", kmsg.OffsetCommit, kerr.IllegalGeneration, true},
+		{"commit unauthorized", kmsg.OffsetCommit, kerr.GroupAuthorizationFailed, false},
+		{"commit fenced", kmsg.OffsetCommit, kerr.FencedInstanceID, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkKafkaSession(t, tc.key, tc.cause, tc.rejoin)
+		})
+	}
+}
+
+func checkKafkaSession(t *testing.T, key kmsg.Key, cause *kerr.Error, recoverable bool) {
+	t.Helper()
 	const topic = "session-recovery"
 	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, topic))
 	require.NoError(t, err)
@@ -92,6 +112,10 @@ func TestKafkaSessionRecovery(t *testing.T) {
 	require.NoError(t, err)
 	delivered := make(chan event.Event, 1)
 	in.SetDeliveryHandler(func(ctx context.Context, e event.Event) error {
+		if e.Type == event.TypeRollback {
+			// The broker may redeliver the record whose commit it rejected.
+			return nil
+		}
 		select {
 		case delivered <- e:
 			return nil
@@ -108,10 +132,25 @@ func TestKafkaSessionRecovery(t *testing.T) {
 	require.NoError(t, err)
 	// Only observe joins after the initial assignment has completed.
 	rejoin := cluster.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.JoinGroup}, Observe: true})
-	cluster.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.Heartbeat}, Err: kerr.UnknownMemberID})
+	cluster.Fault(kfake.Fault{Keys: []kmsg.Key{key}, Err: cause})
+	next := int64(1)
+	if key == kmsg.OffsetCommit {
+		publish(t, client, &kgo.Record{Value: []byte(shutdownEvent)})
+		next++
+	}
+	if !recoverable {
+		select {
+		case <-in.Failed():
+			require.ErrorIs(t, in.Failure(), cause)
+			assertCommitted(t, client, cfg, -1)
+		case <-ctx.Done():
+			t.Fatal("commit failure did not stop consumption")
+		}
+		return
+	}
 	select {
 	case err := <-in.ErrorChan():
-		require.ErrorIs(t, err, kerr.UnknownMemberID)
+		require.ErrorIs(t, err, cause)
 		require.NoError(t, in.Failure(), "lost membership must not terminate the consumer")
 	case <-ctx.Done():
 		t.Fatal("no group session diagnostic")
@@ -127,6 +166,6 @@ func TestKafkaSessionRecovery(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("no delivery after rejoining")
 	}
-	waitForOffset(t, client, cfg, 1)
+	waitForOffset(t, client, cfg, next)
 	require.NoError(t, in.Failure())
 }

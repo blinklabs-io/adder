@@ -177,11 +177,13 @@ func (i *Input) consume(ctx context.Context, client *kgo.Client) error {
 			cancel()
 			if err != nil {
 				err = fmt.Errorf("commit Kafka offsets: %w", err)
-				if ctx.Err() != nil {
-					// Fail ignores errors after cancellation.
-					i.diagnostic(err)
+				// CommitRecords returns these membership errors directly.
+				// Let franz-go rejoin when AllowRebalance releases this poll.
+				if ctx.Err() == nil && !errors.Is(err, kerr.UnknownMemberID) &&
+					!errors.Is(err, kerr.IllegalGeneration) {
+					return err
 				}
-				return err
+				i.diagnostic(err)
 			}
 		}
 		client.AllowRebalance()
