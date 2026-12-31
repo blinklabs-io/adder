@@ -5,13 +5,16 @@ package chainsync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	nodefixture "github.com/blinklabs-io/adder/internal/plugintest"
 	"github.com/blinklabs-io/adder/plugin"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -20,7 +23,8 @@ import (
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
-func TestKafkaRecordingRecovery(t *testing.T) {
+func newRecordingTopic(t *testing.T) ([]string, string) {
+	t.Helper()
 	brokers := plugin.SplitAndTrim(os.Getenv("ADDER_TEST_KAFKA_BROKERS"))
 	topic := fmt.Sprintf("adder-recording-%d", time.Now().UnixNano())
 	if len(brokers) == 0 {
@@ -31,6 +35,11 @@ func TestKafkaRecordingRecovery(t *testing.T) {
 	} else {
 		createRecordingTopic(t, brokers, topic)
 	}
+	return brokers, topic
+}
+
+func TestKafkaRecordingRecovery(t *testing.T) {
+	brokers, topic := newRecordingTopic(t)
 	exerciseRecorder(t, func() (func(context.Context, []byte) error, func()) {
 		client, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.AllowIdempotentProduceCancellation())
 		require.NoError(t, err)
@@ -106,18 +115,59 @@ func TestKafkaRecordingConfiguration(t *testing.T) {
 		_, err := plugin.GetPlugin(plugin.PluginTypeInput, "chainsync", cfg)
 		require.Error(t, err, "%v", bad)
 	}
+	// An unusable state file must fail startup before dialing the node.
+	badPath := maps.Clone(config)
+	badPath["state-path"] = t.TempDir()
+	badPath["socket-path"] = filepath.Join(t.TempDir(), "missing.sock")
+	source := mustConfiguredPlugin(t, badPath).(*ChainSync)
+	if err := source.StartContext(t.Context()); err == nil || !strings.Contains(err.Error(), "recording state-path") {
+		t.Fatalf("startup must open recording state before dialing the node, got %v", err)
+	}
+
 	c := mustConfiguredPlugin(t, config).(*ChainSync)
 	require.Nil(t, c.stateStore)
 	require.NotNil(t, c.kafkaRecording)
+	require.True(t, c.kafkaRecording.tls)
+	brokers, topic := newRecordingTopic(t)
+	config["recording-brokers"] = strings.Join(brokers, ",")
+	config["recording-topic"] = topic
+	config["recording-tls"] = false
+	config["address"] = nodefixture.Node(t)
+	config["network-magic"] = uint(42)
+	config["ntc-tcp"] = true
+	c = mustConfiguredPlugin(t, config).(*ChainSync)
+	t.Cleanup(func() { require.NoError(t, c.Stop()) })
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
 	for range 2 {
-		var err error
-		c.recorder, err = c.kafkaRecording.open(t.Context())
-		require.NoError(t, err)
-		require.NotNil(t, c.kafkaRecording.client)
+		require.NoError(t, c.StartContext(ctx))
+		if c.recorder == nil || c.kafkaRecording.client == nil {
+			t.Fatal("configured ChainSync started without a recorder or Kafka producer")
+		}
 		require.Equal(t, kgo.AllISRAcks(), c.kafkaRecording.client.OptValue(kgo.RequiredAcks))
-		require.NoError(t, c.closeRecording())
-		require.Nil(t, c.recorder)
-		require.Nil(t, c.kafkaRecording.client)
+		require.NoError(t, c.Stop())
+		if c.recorder != nil || c.kafkaRecording.client != nil {
+			t.Fatal("stopped ChainSync retained its recorder or Kafka producer")
+		}
+	}
+
+	// Neither run received a block. Exactly one start marker must be
+	// durable across both starts, even if the topic was never polled.
+	client, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	require.NoError(t, err)
+	defer client.Close()
+	req := kmsg.NewPtrListOffsetsRequest()
+	partition := kmsg.NewListOffsetsRequestTopicPartition()
+	partition.Timestamp = -1
+	req.Topics = []kmsg.ListOffsetsRequestTopic{{Topic: topic, Partitions: []kmsg.ListOffsetsRequestTopicPartition{partition}}}
+	resp, err := req.RequestWith(ctx, client)
+	require.NoError(t, err)
+	require.Len(t, resp.Topics, 1)
+	require.Len(t, resp.Topics[0].Partitions, 1)
+	end := resp.Topics[0].Partitions[0]
+	require.NoError(t, kerr.ErrorForCode(end.ErrorCode))
+	if end.Offset != 1 {
+		t.Fatalf("expected one Kafka start marker across two starts, got end offset %d", end.Offset)
 	}
 }
 
@@ -127,4 +177,49 @@ func TestKafkaPublisherRejectsUnconfirmedAcks(t *testing.T) {
 	defer client.Close()
 	err = KafkaPublisher(client, "events")(t.Context(), []byte("data"))
 	require.ErrorContains(t, err, "acks=all")
+}
+
+func TestKafkaPublisherFailureRetainsMarker(t *testing.T) {
+	client, err := kgo.NewClient()
+	require.NoError(t, err)
+	client.Close()
+	publish := KafkaPublisher(client, "chain")
+	address := nodefixture.Node(t)
+	store := newFakeStore()
+	attempts := make([][]byte, 0, 2)
+	for i, expected := range []int{1, 2, 2} {
+		recorder, err := NewRecorder(store, "testing", func(ctx context.Context, data []byte) error {
+			attempts = append(attempts, data)
+			if i == 0 {
+				return publish(ctx, data)
+			}
+			return nil
+		})
+		require.NoError(t, err)
+		source := New(WithAddress(address), WithNetworkMagic(42), WithNtcTcp(true), WithRecorder(recorder))
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		err = source.StartContext(ctx)
+		if len(attempts) != expected {
+			t.Errorf("startup %d returned after %d marker attempts, want %d", i+1, len(attempts), expected)
+		}
+		require.NoError(t, source.Stop())
+		cancel()
+		if i == 0 {
+			if !errors.Is(err, kgo.ErrClientClosed) {
+				t.Fatalf("closed Kafka publisher must fail ChainSync startup, got %v", err)
+			}
+		} else {
+			require.NoError(t, err)
+		}
+	}
+	// The failed marker is retried once and the acknowledged one stays put.
+	if len(attempts) != 2 {
+		t.Fatalf("expected one marker and one retry after failed publication, got %d attempts", len(attempts))
+	}
+	require.Equal(t, attempts[0], attempts[1])
+	marker, err := DecodeRecord(attempts[1])
+	require.NoError(t, err)
+	require.Equal(t, RecordStart, marker.Kind)
+	require.Equal(t, uint32(42), marker.NetworkMagic)
+	require.Zero(t, marker.Sequence)
 }

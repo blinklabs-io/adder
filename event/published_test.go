@@ -107,6 +107,44 @@ func TestDecodePublishedTransaction(t *testing.T) {
 	}
 }
 
+func TestDecodePublishedConsumerFeed(t *testing.T) {
+	const watched = "addr_test1qz2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzer3jcu5d8ps7zex2k2xt3uqxgjqnnj83ws8lhrn648jjxtwq2ytjqp"
+	const other = "addr_test1wq5yehcpw4e3r32rltrww40e6ezdckr9v9l0ehptsxeynlg630pts"
+	// A literal broker record catches field renames shared by the publisher and decoder.
+	const record = `{
+		"timestamp":"2026-01-02T03:04:05Z","type":"input.transaction",
+		"context":{"transactionHash":"%s"},
+		"payload":{"blockHash":"","fee":42,"ttl":9007199254740993,
+			"inputs":["%s#2"],"referenceInputs":["%s#3"],
+			"outputs":[{"address":"%s","amount":1}]}
+	}`
+	reports, err := cardano.Compile(event.TypeTransaction, cardano.Criteria{})
+	require.NoError(t, err)
+	alerts, err := cardano.Compile(event.TypeTransaction, cardano.Criteria{Addresses: []string{watched}})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		hash, address string
+		alert         bool
+	}{
+		{strings.Repeat("aa", 32), watched, true},
+		{strings.Repeat("bb", 32), other, false},
+	} {
+		spent, ref := strings.Repeat("12", 32), strings.Repeat("34", 32)
+		wire := fmt.Sprintf(record, tc.hash, spent, ref, tc.address)
+		got, err := event.DecodePublished([]byte(wire))
+		require.NoError(t, err)
+		require.Equal(t, tc.alert, alerts.Match(got))
+		require.True(t, reports.Match(got))
+		require.Equal(t, event.TransactionContext{TransactionHash: tc.hash}, got.Context)
+		tx := got.Payload.(event.TransactionEvent)
+		require.Equal(t, uint64(9007199254740993), tx.TTL)
+		require.Len(t, tx.Inputs, 1)
+		require.Equal(t, spent+"#2", tx.Inputs[0].String())
+		require.Len(t, tx.ReferenceInputs, 1)
+		require.Equal(t, ref+"#3", tx.ReferenceInputs[0].String())
+	}
+}
+
 func TestDecodePublishedRollback(t *testing.T) {
 	m, err := cardano.Compile(event.TypeRollback, cardano.Criteria{})
 	require.NoError(t, err)
@@ -204,6 +242,7 @@ func TestDecodePublishedRejectsMissingData(t *testing.T) {
 		{"malformed block hash", event.TypeTransaction, strings.Replace(tx, `"blockHash":""`, `"blockHash":"zz"`, 1), "blockHash"},
 		{"excess resolved", event.TypeTransaction, add(`"resolvedInputs":[{"address":"` + addr + `","amount":42}]`), "resolvedInputs"},
 		{"missing outputs", event.TypeTransaction, `{"inputs":[],"fee":0,"blockHash":""}`, "outputs"},
+		{"missing inputs", event.TypeTransaction, `{"outputs":[],"fee":0,"blockHash":""}`, "inputs"},
 		{"nil output", event.TypeTransaction, replace("outputs", `[null]`), "address"},
 		{"missing amount", event.TypeTransaction, replace("outputs", `[{"address":"`+addr+`"}]`), "amount"},
 		{"invalid resolved address", event.TypeTransaction, add(`"resolvedInputs":[{"address":"invalid","amount":0}]`), "resolvedInputs"},

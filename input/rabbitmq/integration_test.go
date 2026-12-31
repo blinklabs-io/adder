@@ -18,6 +18,7 @@ import (
 	"github.com/blinklabs-io/adder/output/embedded"
 	publisher "github.com/blinklabs-io/adder/output/rabbitmq"
 	"github.com/blinklabs-io/adder/pipeline"
+	"github.com/blinklabs-io/adder/plugin"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/require"
 )
@@ -53,6 +54,10 @@ func queue(t *testing.T, ch *amqp.Channel, dead string) string {
 		}
 	})
 	return q.Name
+}
+
+func inspectQueue(ch *amqp.Channel, name string) (amqp.Queue, error) {
+	return ch.QueueDeclarePassive(name, true, false, false, false, nil)
 }
 
 func publish(t *testing.T, ch *amqp.Channel, name string, body []byte) {
@@ -132,10 +137,46 @@ func TestRabbitMQRoundTrip(t *testing.T) {
 	require.Equal(t, "marker", string(receive(t, rejected).Body))
 	require.NoError(t, p.Stop())
 	require.NoError(t, p.Failure())
-	state, err := ch.QueueInspect(name)
+	state, err := inspectQueue(ch, name)
 	require.NoError(t, err)
 	require.Zero(t, state.Messages)
 	require.Empty(t, seen)
+}
+
+func TestRabbitMQConfiguredPrefetch(t *testing.T) {
+	url, ch := broker(t)
+	name := queue(t, ch, "")
+	// Wait for every publish to reach the queue before measuring how much
+	// credit the consumer uses while its first handler is blocked.
+	for range 3 {
+		publish(t, ch, name, []byte(`{"type":"input.rollback","timestamp":"2026-01-01T00:00:00Z","payload":{"slotNumber":0,"blockHash":""}}`))
+	}
+	require.Eventually(t, func() bool {
+		state, err := inspectQueue(ch, name)
+		return err == nil && state.Messages == 3
+	}, 5*time.Second, 20*time.Millisecond, "fixture messages did not reach the queue")
+	source, err := plugin.GetPlugin(plugin.PluginTypeInput, "rabbitmq", map[string]any{
+		"url": url, "queue": name, "prefetch": 2,
+	})
+	require.NoError(t, err)
+	entered := make(chan struct{}, 1)
+	source.(plugin.AcknowledgingInput).SetDeliveryHandler(func(ctx context.Context, _ event.Event) error {
+		select {
+		case entered <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	require.NoError(t, source.StartContext(t.Context()))
+	t.Cleanup(func() { require.NoError(t, source.Stop()) })
+	receive(t, entered)
+	state, err := inspectQueue(ch, name)
+	require.NoError(t, err)
+	if state.Messages != 1 {
+		t.Fatalf("prefetch 2 with a blocked handler left %d of 3 messages ready, want 1", state.Messages)
+	}
 }
 
 func TestRabbitMQRedelivery(t *testing.T) {
@@ -170,7 +211,7 @@ func TestRabbitMQRedelivery(t *testing.T) {
 			require.Equal(t, evt, receive(t, entered))
 			publish(t, ch, q, []byte("next"))
 			require.Eventually(t, func() bool {
-				state, err := ch.QueueInspect(q)
+				state, err := inspectQueue(ch, q)
 				return err == nil && state.Messages == 1
 			}, 10*time.Second, 20*time.Millisecond, "second message must remain ready while handler holds the only credit")
 			if !stop {
@@ -187,7 +228,7 @@ func TestRabbitMQRedelivery(t *testing.T) {
 				require.NoError(t, source.Failure())
 			}
 			require.Eventually(t, func() bool {
-				state, err := ch.QueueInspect(q)
+				state, err := inspectQueue(ch, q)
 				return err == nil && state.Consumers == 0 && state.Messages == 2
 			}, 10*time.Second, 20*time.Millisecond)
 			deliveries, err := ch.Consume(q, "", false, false, false, false, nil)

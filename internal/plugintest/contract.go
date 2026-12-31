@@ -50,8 +50,12 @@ func Node(t *testing.T) string {
 				defer stop()
 				chainSyncConfig, err := chainsync.NewConfig(
 					chainsync.WithFindIntersectFunc(func(
-						chainsync.CallbackContext, []common.Point,
+						_ chainsync.CallbackContext, points []common.Point,
 					) (common.Point, chainsync.Tip, error) {
+						// A tip query offers no points the server can select.
+						if len(points) == 0 {
+							return common.Point{}, chainsync.Tip{}, chainsync.ErrIntersectNotFound
+						}
 						return common.Point{}, chainsync.Tip{}, nil
 					}),
 					chainsync.WithRequestNextFunc(

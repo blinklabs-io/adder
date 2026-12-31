@@ -19,6 +19,9 @@ func TestNamedOutputValidation(t *testing.T) {
 	credentials := filepath.Join(t.TempDir(), "test.json")
 	require.NoError(t, os.WriteFile(credentials, []byte(`{"project_id":"test"}`), 0o600))
 	const outputs = "outputs: [{name: a, plugin: log}]\n"
+	invalidCriterion := func(key string) string {
+		return "outputs: [{name: a, plugin: log, filters: [{type: input.transaction, " + key + ": [typo]}]}]"
+	}
 	for _, tc := range []struct{ name, yaml, env, flag, want string }{
 		{"empty", "outputs: []", "", "", "at least one"},
 		{"null filters", "outputs: [{name: a, plugin: log, filters: null}]", "", "", "filters"},
@@ -30,9 +33,15 @@ func TestNamedOutputValidation(t *testing.T) {
 		{"unknown", "outputs: [{name: a, plugin: typo}]", "", "", "unknown output"},
 		{"options", "outputs: [{name: a, plugin: log, options: {pathh: a}}]", "", "", "unknown option"},
 		{"type", "outputs: [{name: a, plugin: log, filters: [{type: typo}]}]", "", "", "unsupported event type"},
-		{"criteria", "outputs: [{name: a, plugin: log, filters: [{type: input.transaction, addresses: [typo]}]}]", "", "", "invalid address"},
+		{"address", invalidCriterion("addresses"), "", "", "invalid address"},
+		{"policy", invalidCriterion("policies"), "", "", "invalid policy"},
+		{"asset", invalidCriterion("asset-fingerprints"), "", "", "invalid asset"},
+		{"pool", invalidCriterion("pool-ids"), "", "", "invalid pool"},
+		{"drep", invalidCriterion("drep-ids"), "", "", "invalid drep"},
 		{"routes", fmt.Sprintf("outputs: [{name: a, plugin: push, options: {serviceAccountFilePath: %q}}, {name: b, plugin: push, options: {serviceAccountFilePath: %q}}]", credentials, credentials), "", "", "duplicate API"},
 		{"yaml", outputs + "output: log", "", "", "conflicts"},
+		{"output options", outputs + "plugins: {output: {log: {level: info}}}", "", "", "conflicts"},
+		{"legacy logging", outputs + "logging: {level: info}", "", "", "conflicts"},
 		{"global filter", outputs + "plugins: {filter: {event: {}}}", "", "", "conflicts"},
 		{"env", outputs, "OUTPUT", "", "conflicts"},
 		{"option env", outputs, "OUTPUT_LOG_LEVEL", "", "conflicts"},
