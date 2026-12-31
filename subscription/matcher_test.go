@@ -24,8 +24,12 @@ func TestFilter(t *testing.T) {
 	require.NoError(t, err)
 	failure := errors.New("rejected")
 	e := event.Event{Type: event.TypeTransaction, Payload: event.TransactionEvent{}, Context: new(int)}
-	calls := 0
-	handler := subscription.Filter(tx, subscription.Filter(typed, func(got context.Context, gotEvent event.Event) error {
+	checks, calls := 0, 0
+	payload := matches(func(e event.Event) bool {
+		checks++
+		return typed.Match(e)
+	})
+	handler := subscription.Filter(tx, subscription.Filter(payload, func(got context.Context, gotEvent event.Event) error {
 		calls++
 		require.Same(t, ctx, got)
 		require.Same(t, e.Context, gotEvent.Context)
@@ -33,10 +37,36 @@ func TestFilter(t *testing.T) {
 		return failure
 	}))
 	require.NoError(t, handler(ctx, event.Event{Type: event.TypeRollback}))
+	require.Zero(t, checks)
 	require.NoError(t, handler(ctx, event.Event{Type: event.TypeTransaction, Payload: "invalid"}))
+	require.Equal(t, 1, checks)
 	require.Zero(t, calls)
 	require.ErrorIs(t, handler(ctx, e), failure)
+	require.Equal(t, 2, checks)
 	require.Equal(t, 1, calls)
+}
+
+func TestRuleAlternatives(t *testing.T) {
+	a := matches(func(e event.Event) bool { return e.Payload == "A" })
+	b := matches(func(e event.Event) bool { return e.Payload == "B" })
+	rules := subscription.Rules{a, subscription.Rules{b}}
+
+	var filtered, dispatched []any
+	filter := subscription.Filter(rules, collect(&filtered))
+	d, err := subscription.New(subscription.Subscription{
+		Name: "alerts", Rules: rules, Handler: collect(&dispatched),
+	})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, d.Shutdown(t.Context())) }()
+
+	for _, payload := range []string{"A", "B", "C"} {
+		e := event.Event{Payload: payload}
+		require.NoError(t, filter(t.Context(), e))
+		require.NoError(t, d.Handle(t.Context(), e))
+	}
+	want := []any{"A", "B"}
+	require.Equal(t, want, filtered)
+	require.Equal(t, want, dispatched)
 }
 
 func TestCompositeRules(t *testing.T) {
