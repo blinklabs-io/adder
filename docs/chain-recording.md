@@ -52,8 +52,11 @@ waits for acknowledgement before advancing. An uncertain publication stops
 the run. Restart with the same ID, store, network and destination to retry
 the pending bytes before requesting more blocks. If the recorded point is no
 longer on the chain, Adder reports the intersection failure and keeps the
-recorded point. Other outputs of the live pipeline retain their existing
-recovery behavior.
+recorded point.
+
+The recording cursor advances before live delivery. On restart, live
+outputs can miss events that were already recorded but still awaiting
+delivery or confirmations. Recover those events from the recording.
 
 ## Kafka publication
 
