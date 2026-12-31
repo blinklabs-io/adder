@@ -242,6 +242,15 @@ func TestKafkaReplayAndFollow(t *testing.T) {
 	waitForOffset(t, client, cfg, 5)
 	require.Equal(t, 50, deliveries)
 	require.Equal(t, []uint64{0, 1, 2, 3}, steps)
+
+	restored, err := openReplay(cfg)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, restored.close()) }()
+	require.NotNil(t, restored.saved)
+	require.Equal(t, int64(4), restored.saved.Offset)
+	require.Equal(t, uint64(3), restored.saved.Sequence)
+	require.Equal(t, block.Point, restored.saved.Point)
+	require.Equal(t, block.Point.Hash, restored.saved.State)
 }
 
 func TestReplayFailuresLeaveTheCheckpointUntouched(t *testing.T) {
@@ -311,7 +320,7 @@ func TestReplayAssignment(t *testing.T) {
 	}
 	_, err = assign(5)
 	require.ErrorIs(t, err, ErrReplayGap)
-	start, _, _ := recording(t)
+	start, block, _ := recording(t)
 	require.NoError(t, in.worker.process(t.Context(), operation(t, 7, start), nil))
 	for _, tc := range []struct{ at, want int64 }{{-2, 8}, {7, 7}, {8, 8}} {
 		got, err := assign(tc.at)
@@ -326,6 +335,35 @@ func TestReplayAssignment(t *testing.T) {
 		_, err = assign(at)
 		require.ErrorIs(t, err, ErrReplayGap)
 	}
+
+	// The start expired. Save its successor, lose the commit, then restart
+	// with the group's unchanged offset pointing at the expired marker.
+	msg := operation(t, 8, block)
+	deliveries := 0
+	handle := func(context.Context, event.Event) error { deliveries++; return nil }
+	require.NoError(t, in.worker.process(t.Context(), msg, handle))
+	require.Equal(t, 27, deliveries)
+	in.worker, err = openReplay(cfg)
+	require.NoError(t, err)
+	in.worker.first = 8
+	got, err = assign(7)
+	require.NoError(t, err)
+	require.Equal(t, int64(8), got)
+	require.NoError(t, in.worker.process(t.Context(), msg, handle))
+	require.Equal(t, 27, deliveries, "redelivered checkpoint ran the handlers again")
+
+	// Once that block also expires, only its successor is required.
+	in.worker.first = 9
+	got, err = assign(7)
+	require.NoError(t, err)
+	require.Equal(t, int64(9), got)
+	for _, at := range []int64{6, 10} {
+		_, err = assign(at)
+		require.ErrorIs(t, err, ErrReplayGap)
+	}
+	in.worker.first = 10
+	_, err = assign(7)
+	require.ErrorIs(t, err, ErrReplayGap)
 }
 
 func TestReplayRejectsBackwardBlock(t *testing.T) {

@@ -90,10 +90,14 @@ func (i *Input) replayOffset(ctx context.Context, assigned map[string]map[int32]
 		return assigned, nil
 	}
 	if w.saved != nil {
-		// Retention may have removed an already-durable record between
-		// checkpointing and committing. Its successor is sufficient.
-		if offset < 0 || (offset == w.saved.Offset && offset+1 == i.worker.first) {
+		if offset < 0 {
 			parts[0] = kgo.NewOffset().At(w.saved.Offset + 1)
+			return assigned, nil
+		}
+		// The group can still point at an expired record after a second
+		// lost commit. Only advance over records covered by this checkpoint.
+		if offset >= w.saved.StartOffset && offset < i.worker.first && i.worker.first <= w.saved.Offset+1 {
+			parts[0] = kgo.NewOffset().At(max(i.worker.first, w.saved.Offset))
 			return assigned, nil
 		}
 		if offset == w.saved.Offset || offset == w.saved.Offset+1 {

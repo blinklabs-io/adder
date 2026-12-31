@@ -62,6 +62,7 @@ type checkpoint struct {
 	NetworkMagic uint32
 	Sequence     uint64
 	Start        ocommon.Point
+	StartOffset  int64
 	Point        ocommon.Point
 	Offset       int64
 	Digest       [sha256.Size]byte
@@ -112,7 +113,8 @@ func (w *replayWorker) restore() error {
 		return fmt.Errorf("decode replay checkpoint: %w", err)
 	}
 	if cp.Version != chainsync.RecordVersion || cp.RecordingID != w.config.RecordingID ||
-		cp.Offset < 0 || cp.Offset == math.MaxInt64 || cp.Sequence > uint64(cp.Offset) ||
+		cp.StartOffset < 0 || cp.Offset < cp.StartOffset || cp.Offset == math.MaxInt64 ||
+		cp.Sequence > math.MaxInt64 || int64(cp.Sequence) > cp.Offset-cp.StartOffset ||
 		!validPoint(cp.Start) || !validPoint(cp.Point) || before(cp.Point, cp.Start) ||
 		(cp.Sequence == 0 && (cp.Point.Slot != cp.Start.Slot || !bytes.Equal(cp.Point.Hash, cp.Start.Hash))) {
 		return errors.New("invalid Kafka replay checkpoint")
@@ -150,7 +152,8 @@ func (w *replayWorker) process(ctx context.Context, msg *kgo.Record, handle plug
 	}
 	next := checkpoint{
 		Version: rec.Version, RecordingID: rec.RecordingID, NetworkMagic: rec.NetworkMagic, Sequence: rec.Sequence,
-		Start: rec.Point, Point: rec.Point, Offset: msg.Offset, Digest: sha256.Sum256(msg.Value),
+		Start: rec.Point, StartOffset: msg.Offset, Point: rec.Point, Offset: msg.Offset,
+		Digest: sha256.Sum256(msg.Value),
 	}
 	if prev := w.saved; prev != nil {
 		if rec.Sequence == prev.Sequence && next.Digest == prev.Digest {
@@ -171,6 +174,7 @@ func (w *replayWorker) process(ctx context.Context, msg *kgo.Record, handle plug
 			return fmt.Errorf("%w: block precedes its checkpoint", ErrReplayGap)
 		}
 		next.Start = prev.Start
+		next.StartOffset = prev.StartOffset
 		next.State = prev.State
 		if rec.Kind == chainsync.RecordRollback {
 			if before(rec.Point, prev.Start) {

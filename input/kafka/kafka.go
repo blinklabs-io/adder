@@ -261,16 +261,24 @@ func (i *Input) commitBatch(ctx context.Context, client *kgo.Client, records []*
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if !retry {
-			return nil
+		if retry {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-rebalance:
+			case <-time.After(delay):
+				continue
+			}
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-rebalance:
-			return nil
-		case <-time.After(delay):
+		if i.worker != nil {
+			// A rejoin can retain buffered records. Re-read the durable
+			// operation before advancing the checkpoint past a lost commit.
+			r := records[0]
+			client.SetOffsets(map[string]map[int32]kgo.EpochOffset{
+				r.Topic: {r.Partition: {Epoch: r.LeaderEpoch, Offset: r.Offset}},
+			})
 		}
+		return nil
 	}
 }
 

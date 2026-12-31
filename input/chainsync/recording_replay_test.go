@@ -16,9 +16,11 @@ import (
 	"github.com/blinklabs-io/adder/event"
 	"github.com/blinklabs-io/adder/input/chainsync"
 	"github.com/blinklabs-io/adder/input/kafka"
+	"github.com/blinklabs-io/adder/internal/kafkatest"
 	"github.com/blinklabs-io/adder/plugin"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kversion"
 )
 
 func TestKafkaRecordingReplay(t *testing.T) {
@@ -40,6 +42,9 @@ func TestKafkaRecordingReplay(t *testing.T) {
 		Brokers: brokers, Topic: topic, Group: topic + "-worker",
 		Replay: &kafka.ReplayConfig{RecordingID: "feed", StatePath: filepath.Join(t.TempDir(), "worker.sqlite")},
 	}
+	probe, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.MaxVersions(kversion.V3_7_0()))
+	require.NoError(t, err)
+	t.Cleanup(probe.Close)
 	interrupted := errors.New("worker interrupted at rollback")
 	for attempt := range 2 {
 		in, err := kafka.New(cfg)
@@ -49,30 +54,38 @@ func TestKafkaRecordingReplay(t *testing.T) {
 			want = live[1:] // The same block is reapplied after the rollback.
 		}
 		got := make([]event.Event, 0, len(want))
-		done := make(chan struct{})
 		in.SetDeliveryHandler(func(_ context.Context, evt event.Event) error {
 			if attempt == 0 && evt.Type == event.TypeRollback {
 				return interrupted
 			}
 			got = append(got, evt)
-			if attempt == 1 && len(got) == len(want) {
-				close(done)
-			}
 			return nil
 		})
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		require.NoError(t, in.StartContext(ctx))
-		select {
-		case <-in.Failed():
-		case <-done:
-		case <-ctx.Done():
-			t.Errorf("worker %d timed out", attempt)
+		t.Cleanup(func() {
+			cancel()
+			require.NoError(t, in.Stop())
+		})
+		if attempt == 0 {
+			select {
+			case <-in.Failed():
+			case <-ctx.Done():
+				t.Fatal("worker did not stop at the rollback")
+			}
+		} else {
+			// The final callback precedes the checkpoint and commit. Wait
+			// for the marker, block, duplicate, rollback and reapplied block.
+			kafkatest.WaitForOffset(t, probe, topic, cfg.Group, 5)
 		}
 		err = in.Stop()
 		cancel()
 		require.NoError(t, err)
 		if attempt == 0 {
 			require.ErrorIs(t, in.Failure(), interrupted)
+			next, err := kafkatest.Committed(t.Context(), probe, topic, cfg.Group)
+			require.NoError(t, err)
+			require.Equal(t, int64(3), next)
 		} else {
 			require.NoError(t, in.Failure())
 		}

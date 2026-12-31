@@ -139,9 +139,10 @@ outputs:
 
 Use one active worker per recording and group. Preserve the topic, group,
 recording ID and checkpoint when restarting. A new consumer with a fresh
-group and file needs the original start marker. An empty topic, a missing
-sequence, an inconsistent checkpoint or an unavailable required offset
-stops the worker. Recover the missing data before restarting. If a rollback
+group and file needs the original start marker. Without a checkpoint an
+empty topic cannot start replay. A missing sequence, an inconsistent
+checkpoint or an unavailable required offset stops the worker. Recover
+the missing data before restarting. If a rollback
 crosses the recorded starting point, the worker returns `kafka.ErrBeforeStart`
 without advancing. Resume from a verified earlier recording if one exists,
 or start a new recording and rebuild the application baseline explicitly.
@@ -173,6 +174,12 @@ operation, even at a new offset. A block reapplied after a rollback has a
 new sequence and runs again. The CLI checkpoints progress only. External
 writes such as log lines can repeat if the worker stops before saving.
 Consumers that maintain their own views must also handle rollback events.
+
+If a commit loses group membership, the worker retries the checkpointed
+operation before advancing. It verifies a repeated record against the
+stored digest and skips its callbacks. If retention removed only operations
+already covered by the checkpoint, the worker can resume at the next
+required offset. It cannot recover a missing successor from the node.
 
 For the end-to-end recovery test, set `ADDER_TEST_KAFKA_BROKERS` and run
 `go test -race -count=1 ./input/chainsync ./input/kafka -run 'TestKafka(RecordingReplay|ReplayAndFollow)'`.
