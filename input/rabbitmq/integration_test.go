@@ -5,6 +5,7 @@ package rabbitmq_test
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"os"
@@ -46,7 +47,7 @@ func queue(t *testing.T, ch *amqp.Channel, dead string) string {
 		args["x-dead-letter-exchange"] = ""
 		args["x-dead-letter-routing-key"] = dead
 	}
-	q, err := ch.QueueDeclare("", true, false, false, false, args)
+	q, err := ch.QueueDeclare("adder-input-"+rand.Text(), true, false, false, false, args)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		if _, err := ch.QueueDelete(q.Name, false, false, false); err != nil {
