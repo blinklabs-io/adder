@@ -76,7 +76,13 @@ func New(opts ...Option) *Output {
 func (o *Output) Role() plugin.PluginType { return plugin.PluginTypeOutput }
 func (o *Output) Start() error            { return o.StartContext(context.Background()) }
 func (o *Output) StartContext(ctx context.Context) error {
-	return o.StartRun(ctx, plugin.BaseConfig{HasInput: true}, o.start, plugin.ShutdownHooks{AfterWait: o.close})
+	return o.StartRun(ctx, plugin.BaseConfig{HasInput: true}, o.start, o.hooks())
+}
+
+func (o *Output) hooks() plugin.ShutdownHooks {
+	// Canceling the client context can stop the sender with records still
+	// buffered. Close releases those promises before waiting for ProduceSync.
+	return plugin.ShutdownHooks{BeforeWait: o.close}
 }
 
 func (o *Output) validate() error {
@@ -102,6 +108,10 @@ func (o *Output) start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("configure Kafka producer: %w", err)
 	}
+	return o.run(ctx, client)
+}
+
+func (o *Output) run(ctx context.Context, client *kgo.Client) error {
 	o.client = client
 	pingCtx, cancel := context.WithTimeout(ctx, o.timeout)
 	defer cancel()
@@ -121,7 +131,7 @@ func (o *Output) start(ctx context.Context) error {
 					return
 				}
 				if o.selected[evt.Type] {
-					if err := o.publish(ctx, evt); err != nil && ctx.Err() == nil {
+					if err := o.publish(ctx, client, evt); err != nil && ctx.Err() == nil {
 						o.reportError(err)
 					}
 				}
@@ -131,14 +141,14 @@ func (o *Output) start(ctx context.Context) error {
 	return nil
 }
 
-func (o *Output) publish(ctx context.Context, evt event.Event) error {
+func (o *Output) publish(ctx context.Context, client *kgo.Client, evt event.Event) error {
 	data, err := json.Marshal(evt)
 	if err != nil {
 		return fmt.Errorf("encode Kafka event: %w", err)
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, o.timeout)
 	defer cancel()
-	_, err = o.client.ProduceSync(requestCtx, &kgo.Record{
+	_, err = client.ProduceSync(requestCtx, &kgo.Record{
 		Key: []byte("adder.events"), Value: data,
 	}).First()
 	if err != nil {
@@ -155,7 +165,7 @@ func (o *Output) close() error {
 	return nil
 }
 
-func (o *Output) Stop() error { return o.Shutdown(plugin.ShutdownHooks{AfterWait: o.close}) }
+func (o *Output) Stop() error { return o.Shutdown(o.hooks()) }
 
 func (o *Output) reportError(err error) {
 	logger := o.Logger()

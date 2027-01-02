@@ -14,6 +14,7 @@ import (
 	"github.com/blinklabs-io/adder/plugin"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kfake"
+	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
@@ -132,6 +133,46 @@ func TestStopCancelsInFlightProduce(t *testing.T) {
 		require.NoError(t, err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("Kafka output did not cancel the in-flight produce before its five-second deadline")
+	}
+}
+
+type queuedRecord chan struct{}
+
+func (q queuedRecord) OnProduceRecordPartitioned(*kgo.Record, int32) {
+	close(q)
+}
+
+func TestStopReleasesBufferedProduce(t *testing.T) {
+	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, "feed"))
+	require.NoError(t, err)
+	t.Cleanup(cluster.Close)
+	o := New()
+	queued := make(queuedRecord)
+	err = o.StartRun(t.Context(), plugin.BaseConfig{HasInput: true}, func(ctx context.Context) error {
+		// Hold the record after partitioning, before any request is in flight.
+		// A disconnected producer can be stopped in exactly this state.
+		client, err := kgo.NewClient(kgo.WithContext(ctx), kgo.SeedBrokers(cluster.ListenAddrs()...),
+			kgo.DefaultProduceTopic("feed"), kgo.ManualFlushing(), kgo.WithHooks(queued),
+			kgo.AllowIdempotentProduceCancellation())
+		if err != nil {
+			return err
+		}
+		return o.run(ctx, client)
+	}, o.hooks())
+	require.NoError(t, err)
+	o.InputChan() <- event.New(event.TypeRollback, time.Now(), nil, event.RollbackEvent{SlotNumber: 1})
+	select {
+	case <-queued:
+	case <-time.After(5 * time.Second):
+		t.Fatal("producer never queued the record")
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- o.Stop() }()
+	select {
+	case err := <-stopped:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop waited for a buffered record that only client.Close can release")
 	}
 }
 
