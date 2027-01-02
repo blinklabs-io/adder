@@ -105,6 +105,9 @@ func (r *Router) prepareDestination(ctx context.Context, customer string, spec p
 			return f, nil
 		})
 		p.SetProcessingObserver(observer)
+		if r.cloud != nil {
+			p.SetWriteGuard(r.cloud.canDeliver)
+		}
 	case *webhook.WebhookOutput:
 		interval := time.Duration(spec.config.IntervalMS) * time.Millisecond
 		group, err := r.acquireGroup(spec.config.LimitGroup, interval)
@@ -113,6 +116,12 @@ func (r *Router) prepareDestination(ctx context.Context, customer string, spec p
 			return nil, err
 		}
 		d.transport = r.transport(group)
+		d.transport.format = spec.values["format"].(string)
+		if r.cloud != nil && d.transport.format == "adder" {
+			// One best-effort attempt per event. Retrying a paused or slow
+			// receiver here can exhaust SendTimeout and revoke the route.
+			webhook.WithRetryConfig(0, 0, 0)(p)
+		}
 		p.SetHTTPClient(&http.Client{Transport: d.transport, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("managed redirects forbidden") }})
 		p.SetLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
 		p.SetProcessingObserver(observer)
@@ -266,7 +275,7 @@ func (d *destination) process(s submission, errorsCh *<-chan error) {
 		return true
 	}
 	d.mu.Lock()
-	if d.revoked || d.ctx.Err() != nil {
+	if d.revoked || d.ctx.Err() != nil || (d.router.cloud != nil && !d.router.cloud.canDeliver()) {
 		d.mu.Unlock()
 		d.drop(s, true)
 		return

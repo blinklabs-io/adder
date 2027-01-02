@@ -9,13 +9,15 @@ block and transaction that it sees.
 
 ## How it works
 
-Choose an input: `chainsync` reads a Cardano node over NtC or NtN, `mempool`
-polls the node's local transaction monitor, and `utxorpc` reads a FollowTip or
-WatchTx stream. The CLI selects one input and one output; the defaults are
-`chainsync` and `log`.
+The CLI selects one input. `chainsync` reads a Cardano node over NtC or NtN,
+`mempool` polls its local transaction monitor and `utxorpc` reads a FollowTip
+or WatchTx stream. The [Kafka](docs/kafka.md) and [RabbitMQ](docs/rabbitmq.md)
+inputs let [independent applications](docs/broker-consumers.md) consume events
+from a shared publisher.
 
-Events pass through the Cardano and event-type filters before reaching the
-selected output and API observer. Outputs apply backpressure; API delivery uses
+The defaults are `chainsync` and `log`. Use one output with shared filters
+or [named outputs](docs/architecture.md#named-standalone-outputs) with
+independent filters. Outputs apply backpressure. The API observer uses
 bounded buffers and can drop events when subscribers are slow.
 
 ![Adder event flow: input plugins, ordered filters, output plugins, and API subscribers](docs/diagrams/data-flow.svg)
@@ -211,15 +213,19 @@ For detailed information about the governance schemas, supported actions, and fi
 ### Log output plugin
 
 `log` is the default output plugin. It writes each filtered event as one text
-or JSON line. `--output-log-level` (environment `OUTPUT_LOG_LEVEL`, YAML
-`plugins.output.log.level`) controls both event output and application
-diagnostics. The default is `info`; accepted levels are `debug`, `info`, `warn`,
-and `error`. Event records are INFO-level, so `warn` and `error` consume events
-without writing them. API event delivery continues at every log level.
+or JSON line. In single-output mode, `--output-log-level` (environment
+`OUTPUT_LOG_LEVEL`, YAML `plugins.output.log.level`) controls event output and
+application diagnostics. The default is `info`. Accepted levels are `debug`,
+`info`, `warn` and `error`. Events are logged at INFO, so `warn` and `error`
+consume events without writing them. API delivery continues at every log level.
 Diagnostics go to stderr at their actual severity, including when another
 output plugin is selected.
 
-For errors-only logging:
+With [named outputs](./docs/architecture.md#named-standalone-outputs), use
+the top-level YAML setting `diagnostic_level` for stderr and each log
+instance's `options.level` for its event records. Both default to `info`.
+
+For errors-only logging in single-output mode, run
 
 ```sh
 adder --output-log-level error
@@ -462,6 +468,8 @@ plugins:
 
 ## Filtering
 
+For independent filters per destination, see [named standalone outputs](docs/architecture.md#named-standalone-outputs) and [Go subscriptions](docs/subscriptions.md).
+
 Adder supports filtering events before they are output using multiple criteria.
 Each filter supports specifying multiple possible values separated by commas.
 When specifying multiple values for a filter, only one of the values specified
@@ -487,6 +495,7 @@ $ ./adder --help
       --filter-address string   specifies address(es) to filter on (comma-separated)
       --filter-asset string     specifies asset fingerprint(s) to filter on (comma-separated)
       --filter-drep string      specifies DRep ID(s) to filter on (comma-separated, hex or bech32)
+      --filter-metadata-label string   specifies transaction metadata label(s) to filter on (comma-separated unsigned integers)
       --filter-policy string    specifies asset policy ID(s) to filter on (comma-separated)
       --filter-pool string      specifies Pool ID(s) to filter on (comma-separated)
       --filter-type string      specifies event type to filter on
@@ -503,6 +512,7 @@ The following filters are available:
 | `--filter-asset`   | Asset fingerprint (asset1…) | `input.transaction`                             |
 | `--filter-pool`    | Stake pool (SPO) ID         | `input.block`, `input.transaction`, `input.governance` |
 | `--filter-drep`    | DRep ID (hex or bech32)     | `input.transaction`, `input.governance`         |
+| `--filter-metadata-label` | Transaction metadata label (unsigned integer) | `input.transaction` |
 
 An event type that a given filter does not apply to is passed through
 unaffected by that filter. For example, an `input.block` event is never
@@ -529,6 +539,19 @@ Note that `input.block` events are matched on the pool alone, because
 `--filter-drep` does not apply to block events. Setting both flags therefore
 does not widen which blocks are emitted.
 
+### Filtering by metadata label
+
+`--filter-metadata-label` takes comma-separated unsigned integers and passes an
+`input.transaction` event only when the transaction metadata contains at least
+one of the listed labels. Transactions without metadata are dropped while the
+filter is set. Other event types are unaffected. Values that are not unsigned
+64-bit integers, including empty list elements such as a trailing comma, are
+rejected at startup. A blank value leaves the filter unset.
+
+```bash
+adder --filter-type input.transaction --filter-metadata-label 17,674
+```
+
 ### Filter flags, environment variables, and config keys
 
 Filter flags use a shortened form that omits the plugin name, but the
@@ -543,6 +566,7 @@ an environment variable (for example `FILTER_ADDRESS`) has no effect:
 | `--filter-policy`  | `FILTER_CARDANO_POLICY`  | `plugins.filter.cardano.policy`  |
 | `--filter-pool`    | `FILTER_CARDANO_POOL`    | `plugins.filter.cardano.pool`    |
 | `--filter-drep`    | `FILTER_CARDANO_DREP`    | `plugins.filter.cardano.drep`    |
+| `--filter-metadata-label` | `FILTER_CARDANO_METADATA_LABEL` | `plugins.filter.cardano.metadata-label` |
 | `--filter-type`    | `FILTER_EVENT_TYPE`      | `plugins.filter.event.type`      |
 
 The `--filter-type` option belongs to the separate `event` filter plugin, which
@@ -558,6 +582,7 @@ plugins:
       address: addr1qyht4ja0zcn45qvyx477qlyp6j5ftu5ng0prt9608dxp6l2j2c79gy9l76sdg0xwhd7r0c0kna0tycz4y5s6mlenh8pq4jxtdy
       pool: pool1z5uqdk7dzdxaae5633fqfcu2eqzy3a3rgtuvy087fdld7yws0xt
       drep: drep1p4h4ea7y70ede2wy7x3t83x4umm63wwq68308f94cmt7szexmnr
+      metadata-label: 17,674
 
     event:
       type: input.governance
@@ -576,6 +601,22 @@ The [library examples](https://docs.blinklabs.io/guides/adder/library-examples/o
 - [Filtering by address and native asset](https://docs.blinklabs.io/guides/adder/library-examples/event-address-filter/)
 - [Writing managed plugins](https://docs.blinklabs.io/guides/adder/library-examples/plugins/) with lifecycle tests
 
+### Matching published events
+
+For a Kafka or RabbitMQ feed configured with `event-types: "transactions,rollbacks"`,
+pass the message body to `event.DecodePublished`. It returns a typed
+`event.TransactionEvent` or `event.RollbackEvent` in the event payload.
+Handle decoding errors before applying a matcher. Unsupported event types,
+incomplete points and missing output fields return errors. Plain
+`json.Unmarshal` into `event.Event` retains its existing generic behavior.
+
+Address, policy and asset fingerprint rules work with the published outputs
+and any resolved inputs. The decoder performs no external lookups. If a rule
+requires spent outputs, enable input resolution on the publisher and check
+that those outputs are present. For native transactions, votes or typed
+metadata, enable `include-cbor` on a source that provides transaction CBOR.
+Without it, the decoder preserves metadata in `TransactionEvent.MetadataJSON`
+because the wire format can represent bytes and text identically.
 
 ### Pipeline startup and shutdown
 
@@ -721,13 +762,17 @@ adder --filter-type input.transaction \
 A stake address is the broader of the two: a payment address matches only that
 exact address, while a stake address matches any address built on that stake
 credential — including other payment addresses of the same wallet — as well as
-stake certificates in the transaction. Both are checked against the
-transaction's outputs. They are also checked against its resolved inputs — so
-that spending *from* a matching address counts, not just receiving to one — but
-when Kupo is configured and resolves the inputs successfully. CLI users can
-set `KUPO_URL`, top-level `kupo_url`, or the input's `kupo-url` option; direct
-Go constructors require `WithKupoUrl`. Adder needs the resolved output to
-identify the address an input spends.
+stake certificates in the transaction. Both match transaction
+outputs. Spending from an address also matches when ChainSync resolves all
+inputs. If a lookup fails, the event still includes outputs but a spend-only
+filter can miss it.
+
+Configure one provider per ChainSync input.
+
+- For Kupo, use `KUPO_URL`, top-level `kupo_url`, or `kupo-url` (`WithKupoUrl` in Go).
+- For a Blockfrost-compatible API, set `--input-chainsync-blockfrost-url`
+  (`WithBlockfrostURL` in Go). Clear any configured Kupo URL or override it
+  with `--input-chainsync-kupo-url=""`.
 
 #### Filtering on a stake pool (SPO)
 

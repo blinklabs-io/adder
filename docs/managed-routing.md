@@ -2,9 +2,47 @@
 
 Managed mode gives one ChainSync input independent customer filter lanes and named output destinations. It is opt-in: ordinary Adder CLI and embedded pipelines retain their existing filters, output backpressure, configuration precedence and `/events` API.
 
-Start with the [five-customer live smoke script](managed-routing-smoke.md). Managed mode is selected with `--managed-config-dir`. Its other operator flags are `--managed-credentials-dir`, `--managed-log-dir`, `--managed-token-file`, `--managed-address` (default `127.0.0.1:8081`), `--managed-allow-hosts` and `--managed-allow-local-targets`. The last flag is an explicit exception for loopback test receivers. Network targets otherwise require HTTPS, an allowed hostname and public destination addresses. The configuration API binds only literal loopback addresses. Place any remote operator access behind a separately administered secure tunnel.
+Start with the [five-customer live smoke script](managed-routing-smoke.md). Select file-based routing with `--managed-config-dir`. Its other operator flags are `--managed-credentials-dir`, `--managed-log-dir`, `--managed-token-file`, `--managed-address` (default `127.0.0.1:8081`), `--managed-allow-hosts` and `--managed-allow-local-targets`. The last flag is an explicit exception for loopback test receivers. Network targets otherwise require HTTPS, an allowed hostname and public destination addresses. The configuration API binds only literal loopback addresses. Place any remote operator access behind a separately administered secure tunnel.
 
 The normal HTTP API and `/events` observer are not started in managed mode. Global filters are rejected. Use ChainSync with `intersect-tip=true`, `auto-reconnect=true`, no `state-path` and no explicit intersect point. Dingo and a public Cardano peer use the same input and route configuration. On process restart Adder starts at the then-current tip; events between runs can be lost. In-process reconnect can replay recent events or emit rollback. Neither the router nor its enabled plugins persist a delivery queue.
+
+## Leased workers
+
+Set `--cloud-api-origin` to an HTTPS origin and supply `ADDER_CLOUD_WORKER_TOKEN` through the process environment. Plain HTTP is limited to literal loopback addresses for tests. Keep the default output and omit the file configuration, credential and operator token flags. Assignments select the destinations. Cloud JSON webhooks accept public HTTPS hostnames on port 443 without a host list. File-based routes still require explicit hosts. Cloud workers check every resolved address before connecting and reject redirects. Keep network egress restricted to prevent access to internal services.
+
+Cloud JSON delivery makes one attempt per event. Public destinations require at least two seconds between attempts per origin. Five failures without a success or one HTTP 410 pause that destination for five minutes. HTTP 429 pauses the shared JSON origin for up to one minute and does not count toward the five failures. The next event after the pause tests recovery. Missed events are not replayed.
+
+Before enabling public JSON destinations, upgrade every worker and verify the assignment was applied. Before rolling back, remove unlisted JSON destinations and verify the new generation on each worker. One incompatible destination can reject the whole assignment.
+
+Upgrade the API in mainnet-only mode first. For existing workers and bodyless registrations, keep the original registration, heartbeat and configuration response fields. Older workers reject unknown fields. Upgrade all workers before requiring named enrollment or enabling a second network.
+
+The CLI registers at `POST /worker/v1/register` with the resolved ChainSync network and magic, for example `{"network":"preview","network_magic":2}`. It rejects conflicting overrides. Registration and every configuration must echo the same network. Use a different enrollment credential for each network.
+
+It uses the returned worker ID and bearer token for `POST heartbeat`, `GET configuration` and `POST applied` under `/worker/v1/{id}/`. The configuration contains the manifest plus customer and credential maps keyed by filename. These stay in memory. An empty assignment is valid. Log destinations use `--managed-log-dir` or a temporary directory removed on shutdown.
+
+Workers advertise `X-Adder-Local-Tests: 1` at registration. A server can include
+`"local_tests":{"alice":{"blocks":2}}` in the configuration to request two more
+Local reports for Alice's blocks filter. Counts range from one to three.
+An empty map or explicit `null` disables all tests. Servers that omit the field retain legacy
+reporting until the first explicit limits on that lease.
+
+Successful responses count toward the limit. HTTP 410 ends a limited test early.
+Legacy requests still log HTTP 410 and never consume a newly enabled test.
+An unchanged revision keeps its count unless the server disables the test.
+On reassignment, the lower of the saved and incoming counts applies.
+Advance the customer revision to restart a test. The server should persist
+remaining counts with accepted reports so replacement workers resume correctly.
+
+When registration returns `X-Adder-Local-Matches: 1`, Adder also posts the newest match per account and rule to `POST /worker/v1/{id}/matches`. This best-effort path flushes every two seconds, holds up to 256 pending keys and summarizes events over 64 KiB. A full queue or memory budget drops the new preview and increments `local_dropped`. Removing or replacing an assignment discards its queued reports and cancels any active report. Webhooks and heartbeats run independently. Set `--managed-log-dir` explicitly to keep writing the fallback `local-log` file as well.
+
+Oversized Local transactions keep the transaction context and fee in lovelace.
+When resolved inputs identify one sender and the amounts balance, the summary
+shows the amount sent, receipts by address and possible change. A self-transfer
+shows the amount returned. Otherwise it lists output amounts without guessing
+direction. `omittedAddresses` counts details that did not fit. Totals include
+all outputs.
+
+Heartbeats run independently of reloads, every five seconds or halfway through the remaining lease if sooner. The worker discards superseded assignments before switching routes. A failed reload retains the previous configuration. A missed renewal retries while the lease is valid. When the lease expires, the worker stops new attempts, cancels in-flight deliveries and exits. A receiver may already have processed a canceled request, so its outcome is uncertain. A supervisor must restart the worker to register again.
 
 ## Files and publication
 
@@ -79,9 +117,58 @@ The registry currently contains 22 output names: the `aws` package registers bot
 | Output | Managed disposition |
 | --- | --- |
 | `log` | Enabled for trusted local JSON append files whose basename starts with the owning customer ID followed by a dot (for example, `u1.events.jsonl`). The actual file open is confined and verifies regular-file identity. No arbitrary output paths or stdout payload destinations. |
-| `webhook` | Enabled for one target, `adder` or `discord` format, instance-owned credentials, confined transport, authority quota and bounded retries. Redirects, environment proxies, private/reserved destinations and DNS changes into denied addresses are rejected. `state-path`, TLS verification bypass and undeclared options are rejected. |
-| `slack`, `telegram`, `discord`, `matrix`, `signal`, `push` | Rejected: bot/server lifecycle, multi-target sending or provider-account quota needs a dedicated adapter. |
+| `webhook` | Enabled for one target, `adder`, `discord`, `slack` or `telegram` format, instance-owned credentials, confined transport, authority quota and bounded retries. Slack requires at least 1000 ms between requests and uses the Slack output’s Cardano event text. Redirects, environment proxies, private/reserved destinations and DNS changes into denied addresses are rejected. `state-path`, TLS verification bypass and undeclared options are rejected. |
+| `slack`, `telegram`, `discord`, `matrix`, `signal`, `push` | Standalone plugins rejected: bot/server lifecycle, multi-target sending or provider-account quota needs a dedicated adapter. |
 | `sns`, `sqs`, `pubsub`, `s3`, `kafka`, `nats`, `mqtt`, `rabbitmq`, `redis`, `postgres`, `clickhouse`, `elasticsearch` | Rejected: SDK/broker buffers, retries, endpoint discovery, credentials and quota boundaries need a dedicated adapter. |
 | `notify`, `notify-json` | Rejected: desktop and file side effects are not customer-isolated. |
 
 Future output adapters must establish lifecycle, allowed events, fanout, retained buffers, rate limits, credentials, target restrictions and observable outcomes. The registry alone is not a hot-reload capability claim.
+
+## Telegram delivery
+
+Use the `webhook` plugin with `format: telegram`. Allow `api.telegram.org` and
+store the [sendMessage](https://core.telegram.org/bots/api#sendmessage)
+URL ending in `/bot<TOKEN>/sendMessage?chat_id=<CHAT_ID>` as a credential.
+Adder posts plain text to one chat, spaces managed requests at least three
+seconds apart per host and honors Telegram's `retry_after`. No bot polling runs.
+
+## Transaction alerts
+
+Allow each messaging provider host on the API and every
+assigned worker. Customers save their own incoming webhook. Alerts use the
+matching filter names, falling back to rule IDs. Each destination gets one
+notification per matching event. Local keeps the latest match per filter.
+
+For a simple ADA transfer between two watched addresses, the alert shows
+the amount, any return to the sender and the fee. Up to five filter names
+appear. All matching address filters count when determining direction.
+
+For direction and change, set `--input-chainsync-blockfrost-url` to a trusted
+Dingo HTTPS base ending in `/api/v0` on the worker’s network. HTTP is allowed
+on literal loopback addresses. Set ChainSync’s `kupo-url` to `""` if `KUPO_URL`
+is set globally. Adder looks up each distinct previous transaction once
+and selects the outputs spent by the new transaction. This works before the
+indexer sees the new transaction. Up to four requests run concurrently with a
+shared three-second deadline and a 4 MiB limit per response. Measure sync lag
+before enabling this on busy networks. If a parent is unavailable, Adder emits
+the event without resolved inputs. Spend-only filters may miss it and payment
+direction may be unknown.
+
+## Shai alerts
+
+Set `--shai-origin` or `ADDER_SHAI_ORIGIN` on any worker that receives market
+rules. Use a trusted HTTPS origin or loopback HTTP for tests. Registration advertises a configured feed with the optional
+`X-Adder-Shai: 1` header. This flag does not indicate feed health. Market data comes
+from Shai independently of the worker’s ChainSync network. Preview and Preprod
+workers can follow the same mainnet prices and pools. Workers without a feed
+reject market assignments.
+
+One WebSocket at `/ws/prices` triggers shared lookups. HTTP polling continues
+every 15 seconds even when the socket is down. Each pair starts a new baseline
+after 45 seconds without a valid observation. A crossing triggers an alert. Spread
+estimates include both pool fees and a fixed 5.28 ADA execution and network
+cost. They are estimates for the specified trade size.
+
+Mainnet transaction alerts can include an estimated USD value using the
+shared Shai feed. Missing or stale quotes, historical events and testnet
+transfers omit the estimate. Raw transaction JSON stays unchanged.

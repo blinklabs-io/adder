@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/adder/event"
+	"github.com/blinklabs-io/adder/internal/slackfmt"
 	"github.com/blinklabs-io/adder/plugin"
 	"github.com/blinklabs-io/adder/plugintest"
 	"github.com/stretchr/testify/require"
@@ -257,7 +258,7 @@ func TestSlackFormatsSupportedEvents(t *testing.T) {
 		{event.Event{Type: event.TypeGovernance, Context: event.GovernanceContext{TransactionHash: "govhash", SlotNumber: 42}, Payload: event.GovernanceEvent{}}, "governance event in transaction govhash"},
 		{event.Event{Type: event.TypeDRepRegistration, Context: event.GovernanceContext{TransactionHash: "govhash", SlotNumber: 42}, Payload: event.DRepCertificateEvent{Certificate: event.DRepCertificateData{CertificateType: "Registration", DRepId: "drep1"}}}, "DRep Registration: drep1"},
 	} {
-		text, err := formatEvent(tc.evt)
+		text, err := slackfmt.Text(tc.evt)
 		require.NoError(t, err)
 		require.Contains(t, text, tc.want)
 	}

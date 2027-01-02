@@ -19,8 +19,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log/slog"
-	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -30,7 +28,6 @@ import (
 
 	"github.com/SundaeSwap-finance/kugo"
 	"github.com/blinklabs-io/adder/event"
-	"github.com/blinklabs-io/adder/internal/logging"
 	"github.com/blinklabs-io/adder/internal/nodeconn"
 	"github.com/blinklabs-io/adder/plugin"
 	"github.com/blinklabs-io/adder/state"
@@ -57,8 +54,8 @@ const (
 	// can see 1000+ events queued before the output drains them.
 	eventChanBuffer = 2048
 
-	// connCloseTimeout bounds how long a node connection close waits for
-	// the connection's goroutines and protocol callbacks to finish.
+	// connCloseTimeout bounds graceful close. Recording also requires a
+	// final join after cancellation to keep one writer per recording.
 	connCloseTimeout = 10 * time.Second
 
 	maxAutoReconnectDelay = 60 * time.Second
@@ -77,8 +74,10 @@ const (
 type ChainSync struct {
 	plugin.Base
 	statusUpdateFunc   StatusUpdateFunc
+	recorder           *Recorder
+	kafkaRecording     *kafkaRecording
 	blockfetchDoneChan chan struct{}
-	kupoClient         *kugo.Client
+	kupoEndpoint       *url.URL
 	// connMu guards oConn. The connection is installed by setupConnection,
 	// read by the chainsync callbacks and the supervisor, and taken by
 	// Stop, which do not all run on the same goroutine. Reach it only
@@ -87,6 +86,7 @@ type ChainSync struct {
 	oConn              *ouroboros.Connection
 	status             *ChainSyncStatus
 	dialFamily         string
+	blockfrostURL      string
 	kupoUrl            string
 	network            string
 	socketPath         string
@@ -176,6 +176,19 @@ func (c *ChainSync) StartContext(ctx context.Context) error {
 }
 
 func (c *ChainSync) start(ctx context.Context) error {
+	if err := validateResolvers(c.blockfrostURL, c.kupoUrl); err != nil {
+		return err
+	}
+	if c.kafkaRecording != nil {
+		rec, err := c.kafkaRecording.open(ctx)
+		if err != nil {
+			return err
+		}
+		c.recorder = rec
+	}
+	if c.recorder != nil && (c.stateStore != nil || c.openStateStore != nil || len(c.intersectPoints) > 0) {
+		return errors.New("recording cannot use a separate cursor or explicit intersect point")
+	}
 	if err := c.ensureStateStore(); err != nil {
 		return err
 	}
@@ -232,7 +245,7 @@ func (c *ChainSync) shutdownHooks(ctx context.Context) plugin.ShutdownHooks {
 				}
 				c.stateStore = nil
 			}
-			return err
+			return errors.Join(err, c.closeRecording())
 		},
 	}
 }
@@ -277,7 +290,15 @@ func (c *ChainSync) closeConn(ctx context.Context) error {
 		connCloseTimeout,
 	)
 	defer cancel()
-	return conn.Close(closeCtx)
+	err := conn.Close(closeCtx)
+	if err != nil && c.recorder != nil {
+		// A timed-out Close leaves protocol callbacks running. Cancel the
+		// publisher and join those callbacks before a reconnect can read
+		// the cursor or shutdown can release the recording store.
+		c.Fail(fmt.Errorf("closing recording connection: %w", err))
+		return errors.Join(err, conn.Close(context.WithoutCancel(ctx)))
+	}
+	return err
 }
 
 func (c *ChainSync) setupConnection(ctx context.Context) error {
@@ -329,22 +350,24 @@ func (c *ChainSync) setupConnection(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	chainSyncConfig, err := ochainsync.NewConfig(
+		ochainsync.WithRollForwardFunc(c.handleRollForward),
+		ochainsync.WithRollBackwardFunc(c.handleRollBackward),
+		// Enable pipelining of RequestNext messages to speed up chainsync
+		ochainsync.WithPipelineLimit(50),
+		// Recv queue must exceed pipeline limit to avoid "message queue
+		// limit exceeded" errors during rapid catch-up sync
+		ochainsync.WithRecvQueueSize(100),
+	)
+	if err != nil {
+		return err
+	}
 	// Create connection
 	conn, err := nodeconn.Dial(ctx, c.dialFamily, c.dialAddress,
 		ouroboros.WithNetworkMagic(c.networkMagic),
 		ouroboros.WithNodeToNode(useNtn),
 		ouroboros.WithKeepAlive(true),
-		ouroboros.WithChainSyncConfig(
-			ochainsync.NewConfig(
-				ochainsync.WithRollForwardFunc(c.handleRollForward),
-				ochainsync.WithRollBackwardFunc(c.handleRollBackward),
-				// Enable pipelining of RequestNext messages to speed up chainsync
-				ochainsync.WithPipelineLimit(50),
-				// Recv queue must exceed pipeline limit to avoid "message queue
-				// limit exceeded" errors during rapid catch-up sync
-				ochainsync.WithRecvQueueSize(100),
-			),
-		),
+		ouroboros.WithChainSyncConfig(chainSyncConfig),
 		ouroboros.WithBlockFetchConfig(blockFetchConfig),
 	)
 	if err != nil {
@@ -391,17 +414,28 @@ func (c *ChainSync) connect(ctx context.Context) (<-chan error, error) {
 		conn.BlockFetch().Client.Start()
 	}
 	c.pendingBlockPoints = make([]ocommon.Point, 0)
-	if c.intersectTip {
-		tip, err := conn.ChainSync().Client.GetCurrentTip()
-		if err != nil {
-			return nil, err
-		}
-		c.intersectPoints = []ocommon.Point{tip.Point}
-	}
-	if err := conn.ChainSync().Client.Sync(c.intersectPoints); err != nil {
+	if err := c.syncFromCursor(ctx, conn.ChainSync().Client); err != nil {
 		return nil, err
 	}
 	return conn.ErrorChan(), nil
+}
+
+func (c *ChainSync) syncFromCursor(ctx context.Context, client *ochainsync.Client) error {
+	points := c.intersectPoints
+	if c.recorder != nil {
+		point, err := c.recorder.begin(ctx, c.networkMagic, client.GetCurrentTip)
+		if err != nil {
+			return err
+		}
+		points = []ocommon.Point{point}
+	} else if c.intersectTip {
+		tip, err := client.GetCurrentTip()
+		if err != nil {
+			return err
+		}
+		points = []ocommon.Point{tip.Point}
+	}
+	return client.Sync(points)
 }
 
 // superviseConnection owns the node connection for the life of a run. It
@@ -510,7 +544,7 @@ func (c *ChainSync) reconnect(
 		default:
 		}
 		// Set the intersect points from the cursor cache
-		if len(c.cursorCache) > 0 {
+		if c.recorder == nil && len(c.cursorCache) > 0 {
 			c.intersectPoints = c.cursorCache[:]
 		}
 		connErrChan, err := c.connect(ctx)
@@ -539,12 +573,16 @@ func (c *ChainSync) handleRollBackward(
 	tip ochainsync.Tip,
 ) error {
 	c.lastTip = tip
-	evt := event.New(
-		event.TypeRollback,
-		time.Now(),
-		nil,
-		event.NewRollbackEvent(point),
-	)
+	now := time.Now()
+	if c.recorder != nil {
+		now = now.UTC()
+	}
+	evt := rollbackEvent(point, now)
+	if c.recorder != nil {
+		if err := c.record(Record{Kind: RecordRollback, Point: point, UnixNano: evt.Timestamp.UnixNano()}); err != nil {
+			return err
+		}
+	}
 	// Remove rolled-back events from buffer
 	if len(c.delayBuffer) > 0 {
 		// We iterate backwards to avoid the issues with deleting from a list while iterating over it
@@ -588,120 +626,52 @@ func (c *ChainSync) handleRollForward(
 ) error {
 	c.lastTip = tip
 	var block ledger.Block
-	tmpEvents := make([]event.Event, 0, 20)
 	switch v := blockData.(type) {
 	case ledger.Block:
 		block = v
 	case ledger.BlockHeader:
-		c.pendingBlockPoints = append(
-			c.pendingBlockPoints,
-			ocommon.Point{
-				Hash: v.Hash().Bytes(),
-				Slot: v.SlotNumber(),
-			},
-		)
-		// Don't fetch block unless we hit the batch size or are close to tip
-		if v.SlotNumber() < (tip.Point.Slot-10000) && len(c.pendingBlockPoints) < blockBatchSize {
-			return nil
+		point := ocommon.NewPoint(v.SlotNumber(), v.Hash().Bytes())
+		if c.recorder == nil {
+			c.pendingBlockPoints = append(c.pendingBlockPoints, point)
+			if v.SlotNumber() < (tip.Point.Slot-10000) && len(c.pendingBlockPoints) < blockBatchSize {
+				return nil
+			}
 		}
-		// Request pending block range
-		c.blockfetchDoneChan = make(chan struct{})
 		// This callback runs on a connection goroutine, so the connection
 		// can be taken by Stop underneath it.
 		conn := c.conn()
 		if conn == nil {
 			return errors.New("chainsync: connection closed during block fetch")
 		}
+		if c.recorder != nil {
+			// A batch-done callback can also signal a failed batch. Require
+			// the requested block before accepting a pipelined rollback.
+			fetched, err := conn.BlockFetch().Client.GetBlock(point)
+			if err != nil {
+				return fmt.Errorf("fetch recording block at slot %d: %w", point.Slot, err)
+			}
+			block = fetched
+			break
+		}
+		// Request pending block range
+		c.blockfetchDoneChan = make(chan struct{})
 		if err := conn.BlockFetch().Client.GetBlockRange(c.pendingBlockPoints[0], c.pendingBlockPoints[len(c.pendingBlockPoints)-1]); err != nil {
 			return err
 		}
 		c.pendingBlockPoints = make([]ocommon.Point, 0)
 		// Wait for block-fetch to finish
-		<-c.blockfetchDoneChan
-		return nil
+		select {
+		case <-c.blockfetchDoneChan:
+			return nil
+		case <-c.Context().Done():
+			return c.Context().Err()
+		}
 	default:
 		return errors.New("unknown type")
 	}
-	blockEvt := event.New(
-		event.TypeBlock,
-		time.Now(),
-		event.NewBlockHeaderContext(block.Header(), c.networkMagic),
-		event.NewBlockEvent(block, c.includeCbor),
-	)
-	tmpEvents = append(tmpEvents, blockEvt)
-	for t, transaction := range block.Transactions() {
-		resolvedInputs, err := resolveTransactionInputs(transaction, c)
-		if err != nil {
-			slog.Error(
-				"failed to resolve transaction inputs via Kupo, emitting without resolved inputs",
-				"err",
-				err,
-			)
-			resolvedInputs = nil
-		}
-		if t < 0 || t > math.MaxUint32 {
-			return errors.New("invalid number of transactions")
-		}
-		txEvt := event.New(
-			event.TypeTransaction,
-			time.Now(),
-			event.NewTransactionContext(
-				block,
-				transaction,
-				uint32(t),
-				c.networkMagic,
-			),
-			event.NewTransactionEvent(
-				block,
-				transaction,
-				c.includeCbor,
-				resolvedInputs,
-			),
-		)
-		tmpEvents = append(tmpEvents, txEvt)
-		// Emit governance event if transaction contains governance data
-		if event.HasGovernanceData(transaction) {
-			govEvt := event.New(
-				event.TypeGovernance,
-				time.Now(),
-				event.NewGovernanceContext(
-					block,
-					transaction,
-					//nolint:gosec // t is bounds-checked above
-					uint32(t),
-					c.networkMagic,
-				),
-				event.NewGovernanceEvent(
-					block,
-					transaction,
-					c.includeCbor,
-				),
-			)
-			tmpEvents = append(tmpEvents, govEvt)
-		}
-		// Emit DRep certificate events
-		if drepCerts := event.ExtractDRepCertificates(transaction); len(
-			drepCerts,
-		) > 0 {
-			drepCtx := event.NewGovernanceContext(
-				block,
-				transaction,
-				//nolint:gosec // t is bounds-checked above
-				uint32(t),
-				c.networkMagic,
-			)
-			for _, cert := range drepCerts {
-				if evtType, ok := event.DRepEventType(cert.CertificateType); ok {
-					drepEvt := event.New(
-						evtType,
-						time.Now(),
-						drepCtx,
-						event.NewDRepCertificateEvent(block, cert),
-					)
-					tmpEvents = append(tmpEvents, drepEvt)
-				}
-			}
-		}
+	tmpEvents, err := c.liveBlockEvents(blockType, block)
+	if err != nil {
+		return err
 	}
 	updateTip := ochainsync.Tip{
 		Point: ocommon.Point{
@@ -758,87 +728,9 @@ func (c *ChainSync) handleBlockFetchBlock(
 	blockType uint,
 	block ledger.Block,
 ) error {
-	events := make([]event.Event, 0, 20)
-	blockEvt := event.New(
-		event.TypeBlock,
-		time.Now(),
-		event.NewBlockContext(block, c.networkMagic),
-		event.NewBlockEvent(block, c.includeCbor),
-	)
-	events = append(events, blockEvt)
-	for t, transaction := range block.Transactions() {
-		resolvedInputs, err := resolveTransactionInputs(transaction, c)
-		if err != nil {
-			slog.Error(
-				"failed to resolve transaction inputs via Kupo, emitting without resolved inputs",
-				"err",
-				err,
-			)
-			resolvedInputs = nil
-		}
-		if t < 0 || t > math.MaxUint32 {
-			return errors.New("invalid number of transactions")
-		}
-		txEvt := event.New(
-			event.TypeTransaction,
-			time.Now(),
-			event.NewTransactionContext(
-				block,
-				transaction,
-				uint32(t),
-				c.networkMagic,
-			),
-			event.NewTransactionEvent(
-				block,
-				transaction,
-				c.includeCbor,
-				resolvedInputs,
-			),
-		)
-		events = append(events, txEvt)
-		// Emit governance event if transaction contains governance data
-		if event.HasGovernanceData(transaction) {
-			govEvt := event.New(
-				event.TypeGovernance,
-				time.Now(),
-				event.NewGovernanceContext(
-					block,
-					transaction,
-					//nolint:gosec // t is bounds-checked above
-					uint32(t),
-					c.networkMagic,
-				),
-				event.NewGovernanceEvent(
-					block,
-					transaction,
-					c.includeCbor,
-				),
-			)
-			events = append(events, govEvt)
-		}
-		// Emit DRep certificate events
-		if drepCerts := event.ExtractDRepCertificates(transaction); len(
-			drepCerts,
-		) > 0 {
-			drepCtx := event.NewGovernanceContext(
-				block,
-				transaction,
-				//nolint:gosec // t is bounds-checked above
-				uint32(t),
-				c.networkMagic,
-			)
-			for _, cert := range drepCerts {
-				if evtType, ok := event.DRepEventType(cert.CertificateType); ok {
-					drepEvt := event.New(
-						evtType,
-						time.Now(),
-						drepCtx,
-						event.NewDRepCertificateEvent(block, cert),
-					)
-					events = append(events, drepEvt)
-				}
-			}
-		}
+	events, err := c.liveBlockEvents(blockType, block)
+	if err != nil {
+		return err
 	}
 	for _, evt := range events {
 		if !c.Emit(evt) {
@@ -898,9 +790,9 @@ func (c *ChainSync) updateStatus(
 	}
 }
 
-func getKupoClient(c *ChainSync) (*kugo.Client, error) {
-	if c.kupoClient != nil {
-		return c.kupoClient, nil
+func getKupoEndpoint(c *ChainSync) (*url.URL, error) {
+	if c.kupoEndpoint != nil {
+		return c.kupoEndpoint, nil
 	}
 
 	// Validate URL first
@@ -915,17 +807,6 @@ func getKupoClient(c *ChainSync) (*kugo.Client, error) {
 		return nil, errors.New("invalid kupo URL host")
 	}
 
-	KugoCustomLogger := logging.NewKugoCustomLoggerWithLogger(
-		logging.GetLoggerForComponent("kupo"),
-	)
-
-	// Create client with timeout
-	k := kugo.New(
-		kugo.WithEndpoint(c.kupoUrl),
-		kugo.WithLogger(KugoCustomLogger),
-		kugo.WithTimeout(defaultKupoTimeout),
-	)
-
 	httpClient := &http.Client{
 		Timeout: 2 * time.Second,
 	}
@@ -933,7 +814,7 @@ func getKupoClient(c *ChainSync) (*kugo.Client, error) {
 	healthURL := kupoURL.JoinPath("health")
 
 	// Create context with timeout
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(c.Context(), 3*time.Second)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(
@@ -966,97 +847,79 @@ func getKupoClient(c *ChainSync) (*kugo.Client, error) {
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
+	// A syncing Kupo (202) can still serve previously indexed outputs.
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
 		return nil, fmt.Errorf(
 			"health check failed with status code: %d",
 			resp.StatusCode,
 		)
 	}
 
-	c.kupoClient = k
-	return k, nil
+	c.kupoEndpoint = kupoURL
+	return kupoURL, nil
 }
 
-// resolveTransactionInputs resolves the transaction inputs by using the
-// Kupo client and fetching the corresponding transaction outputs.
+func kupoOutput(ctx context.Context, base *url.URL, hash string, index uint32) (ledger.TransactionOutput, error) {
+	ctx, cancel := context.WithTimeout(ctx, defaultKupoTimeout)
+	defer cancel()
+	endpoint := base.JoinPath("v1", "matches", fmt.Sprintf("%d@%s", index, hash))
+	// kugo.Match uses an int, so missing and null indices would match output zero.
+	var matches []struct {
+		TransactionID string     `json:"transaction_id"`
+		OutputIndex   *uint32    `json:"output_index"`
+		Address       string     `json:"address"`
+		Value         kugo.Value `json:"value"`
+	}
+	if err := fetchInputJSON(ctx, &http.Client{}, endpoint.String(), &matches); err != nil {
+		return nil, err
+	}
+	if len(matches) != 1 {
+		return nil, errors.New("expected exactly one match")
+	}
+	match := matches[0]
+	if match.TransactionID != hash || match.OutputIndex == nil || *match.OutputIndex != index {
+		return nil, errors.New("output reference mismatch")
+	}
+	if amount, ok := match.Value["ada"]["lovelace"]; !ok || !amount.BigInt().IsUint64() {
+		return nil, errors.New("invalid Kupo output amount")
+	}
+	return NewResolvedTransactionOutput(kugo.Match{Address: match.Address, Value: match.Value})
+}
+
+// resolveTransactionInputs uses one operator-configured source per network.
 func resolveTransactionInputs(
 	transaction ledger.Transaction,
 	c *ChainSync,
 ) ([]ledger.TransactionOutput, error) {
-	var resolvedInputs []ledger.TransactionOutput
-
-	// Use Kupo client to resolve inputs if available
-	if c.kupoUrl != "" {
-		k, err := getKupoClient(c)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get Kupo client: %w", err)
-		}
-
-		for _, input := range transaction.Inputs() {
-			// Extract transaction ID and index from the input
-			txId := input.Id().String()
-			txIndex := int(input.Index())
-
-			// Add timeout for matches query
-			ctx, cancel := context.WithTimeout(
-				context.Background(),
-				defaultKupoTimeout,
-			)
-			defer cancel()
-
-			// Create a simple transaction identifier
-			txID := fmt.Sprintf("%d@%s", txIndex, txId)
-			matches, err := k.Matches(ctx, kugo.Transaction(txID))
-			if err != nil {
-				if errors.Is(err, context.DeadlineExceeded) {
-					return nil, fmt.Errorf(
-						"kupo matches query timed out after %v",
-						defaultKupoTimeout,
-					)
-				}
-				return nil, fmt.Errorf(
-					"error fetching matches for input TxId: %s, Index: %d. Error: %w",
-					txId,
-					txIndex,
-					err,
-				)
-			}
-
-			logger := logging.GetLoggerForComponent("input.chainsync")
-			if len(matches) == 0 {
-				logger.Warn(
-					"no matches found for input, could be due to Kupo not in sync.",
-					"txId",
-					txId,
-					"txIndex",
-					txIndex,
-				)
-			} else {
-				logger.Debug(
-					"found matches for input",
-					"count",
-					len(matches),
-					"txId",
-					txId,
-					"txIndex",
-					txIndex,
-				)
-				for _, match := range matches {
-					logger.Debug(
-						"resolved match detail",
-						"match",
-						match,
-					)
-					transactionOutput, err := NewResolvedTransactionOutput(match)
-					if err != nil {
-						return nil, err
-					}
-					resolvedInputs = append(resolvedInputs, transactionOutput)
-				}
-			}
-		}
+	if c.blockfrostURL == "" && c.kupoUrl == "" {
+		return nil, nil
 	}
-	return resolvedInputs, nil
+	// Phase-2 failures spend collateral. ResolvedInputs must correspond to
+	// the ordinary body inputs, none of which were spent in this case.
+	if !transaction.IsValid() {
+		return nil, nil
+	}
+	if c.blockfrostURL != "" {
+		return resolveBlockfrost(c.Context(), c.blockfrostURL, transaction.Inputs())
+	}
+	inputs := transaction.Inputs()
+	if len(inputs) == 0 {
+		return nil, nil
+	}
+	endpoint, err := getKupoEndpoint(c)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get Kupo endpoint: %w", err)
+	}
+	resolved := make([]ledger.TransactionOutput, 0, len(inputs))
+	for _, input := range inputs {
+		hash, index := input.Id().String(), input.Index()
+		output, err := kupoOutput(c.Context(), endpoint, hash, index)
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve Kupo output %d@%s: %w", index, hash, err)
+		}
+		resolved = append(resolved, output)
+	}
+	return resolved, nil
 }
 
 var _ plugin.ManagedPlugin = (*ChainSync)(nil)

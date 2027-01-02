@@ -109,7 +109,66 @@ func pbTransactionEvent(
 	if w := pbWithdrawals(tx.GetWithdrawals()); len(w) > 0 {
 		evt.Withdrawals = w
 	}
+	evt.Metadata = pbMetadata(tx)
 	return evt
+}
+
+// pbMetadata converts the auxiliary metadata of a protobuf transaction into
+// the label-keyed MetaMap that the ledger decoders produce. It returns nil
+// when the transaction carries no metadata labels.
+func pbMetadata(tx *cardanopb.Tx) lcommon.TransactionMetadatum {
+	entries := tx.GetAuxiliary().GetMetadata()
+	if len(entries) == 0 {
+		return nil
+	}
+	pairs := make([]lcommon.MetaPair, 0, len(entries))
+	for _, entry := range entries {
+		pairs = append(pairs, lcommon.MetaPair{
+			Key: lcommon.MetaInt{
+				Value: new(big.Int).SetUint64(entry.GetLabel()),
+			},
+			Value: pbMetadatumToLedger(entry.GetValue()),
+		})
+	}
+	return lcommon.MetaMap{Pairs: pairs}
+}
+
+// pbMetadatumToLedger converts a protobuf metadatum. An unset metadatum maps
+// to nil.
+func pbMetadatumToLedger(m *cardanopb.Metadatum) lcommon.TransactionMetadatum {
+	switch v := m.GetMetadatum().(type) {
+	case *cardanopb.Metadatum_Int:
+		return lcommon.MetaInt{Value: big.NewInt(v.Int)}
+	case *cardanopb.Metadatum_Bytes:
+		return lcommon.MetaBytes{Value: v.Bytes}
+	case *cardanopb.Metadatum_Text:
+		return lcommon.MetaText{Value: v.Text}
+	case *cardanopb.Metadatum_Array:
+		items := make(
+			[]lcommon.TransactionMetadatum,
+			0,
+			len(v.Array.GetItems()),
+		)
+		for _, item := range v.Array.GetItems() {
+			items = append(items, pbMetadatumToLedger(item))
+		}
+		return lcommon.MetaList{Items: items}
+	case *cardanopb.Metadatum_Map:
+		pairs := make(
+			[]lcommon.MetaPair,
+			0,
+			len(v.Map.GetPairs()),
+		)
+		for _, pair := range v.Map.GetPairs() {
+			pairs = append(pairs, lcommon.MetaPair{
+				Key:   pbMetadatumToLedger(pair.GetKey()),
+				Value: pbMetadatumToLedger(pair.GetValue()),
+			})
+		}
+		return lcommon.MetaMap{Pairs: pairs}
+	default:
+		return nil
+	}
 }
 
 func pbGovernanceContext(
@@ -409,6 +468,7 @@ func pbBuildTransaction(
 		fee:       fee,
 		ttl:       ttl,
 		isValid:   tx.GetSuccessful(),
+		metadata:  pbMetadata(tx),
 	}
 }
 
@@ -425,6 +485,7 @@ type pbTransaction struct {
 	fee       *big.Int
 	ttl       uint64
 	isValid   bool
+	metadata  lcommon.TransactionMetadatum
 }
 
 func (t *pbTransaction) Id() lcommon.Blake2b256 { return t.txHash }
@@ -448,7 +509,7 @@ func (t *pbTransaction) Cbor() []byte { return nil }
 func (t *pbTransaction) Hash() lcommon.Blake2b256 { return t.txHash }
 
 func (t *pbTransaction) LeiosHash() lcommon.Blake2b256          { return t.txHash }
-func (t *pbTransaction) Metadata() lcommon.TransactionMetadatum { return nil }
+func (t *pbTransaction) Metadata() lcommon.TransactionMetadatum { return t.metadata }
 func (t *pbTransaction) AuxiliaryData() lcommon.AuxiliaryData   { return nil }
 
 func (t *pbTransaction) IsValid() bool { return t.isValid }

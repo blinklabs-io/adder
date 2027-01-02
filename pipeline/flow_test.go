@@ -573,7 +573,7 @@ func TestFlowOutputChanLoopBlockedDoneChan(t *testing.T) {
 
 	// We start the loop manually
 	p.wg.Add(1)
-	go p.outputChanLoop([]chan<- event.Event{out.InputChan()})
+	go p.outputChanLoop([]destination{{input: out.InputChan()}})
 
 	sent := make(chan struct{})
 	// Send an event to outputChan so it is read and blocks on out.InputChan()

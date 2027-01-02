@@ -52,11 +52,17 @@ Adder is built around a concurrent **Pipeline-Plugin** architecture. Data flows 
 into the first filter; each filter feeds the next. Without filters, inputs feed
 the terminal output loop directly. See [pipeline.go](../pipeline/pipeline.go).
 
-By default, the `adder` CLI uses a narrower subset of that capability:
+The Go API also accepts `AddFilteredOutput(sink, matcher...)`. Rules run
+after any shared filters and before each output queue. A match on any rule
+sends one copy to that output. The observer still receives the shared
+stream. A full destination can slow the sender. For applications supplying
+their own events, see [Go subscriptions](subscriptions.md).
 
-- **Exactly one input**: the plugin named by `--input` / `INPUT` (`chainsync`, `mempool`, or `utxorpc`).
-- **Every registered filter**: `cardano` then `event`, in registration order.
-- **Exactly one output**: the plugin named by `--output` / `OUTPUT` (`log`, `webhook`, `telegram`, `push`, `notify`, or `notify-json`). The default is `log`.
+In the legacy single-output configuration, the CLI uses a narrower subset of that capability:
+
+- **Exactly one input**: the plugin named by `--input` / `INPUT` (`chainsync`, `mempool`, `utxorpc`, `kafka`, or `rabbitmq`).
+- **Filters**: `cardano` then `event` for channel inputs. Broker inputs use per-output rules so they can distinguish a verified miss from pending processing.
+- **Exactly one output**: the plugin named by `--output` / `OUTPUT` (for example `log`, `kafka`, `rabbitmq`, `webhook` or `notify-json`). The default is `log`. Broker inputs require a [confirming output](subscriptions.md#sources-that-require-acknowledgement).
 - **API observer**: a best-effort copy of events after filtering.
 
 Embedding the `pipeline` package directly in your own Go program unlocks the
@@ -64,6 +70,47 @@ multi-input / multi-output form, including pipelines with no output or observer.
 With no consumers the terminal loop drains and discards events. The application
 uses one network per process; input network selection does not replace the
 shared genesis configuration used for epoch calculations.
+
+### Named standalone outputs
+
+Use `outputs` to give each instance its own plugin options and compiled
+filters. This example runs two copies of the log plugin from one source.
+
+```yaml
+input: chainsync
+diagnostic_level: warn
+outputs:
+  - name: wallet
+    plugin: log
+    options: {format: json, path: wallet.jsonl}
+    filters:
+      - type: input.transaction
+        addresses: [addr_test1wq5yehcpw4e3r32rltrww40e6ezdckr9v9l0ehptsxeynlg630pts]
+      - type: input.rollback
+  - name: reporting
+    plugin: log
+    options: {format: json, path: reports.jsonl}
+    filters:
+      - type: input.transaction
+      - type: input.rollback
+```
+
+Rules are alternatives. A rule selects one canonical type and may include
+`addresses`, `policies`, `asset-fingerprints`, `pool-ids` or `drep-ids`
+compatible with that type. Omit filters for the full feed. Each plugin's
+own event selection still applies. The API observer receives the shared
+feed, including events that none of the named outputs selected.
+
+Use unique names. Configure options inside each instance. Explicit legacy
+`output`, `logging`, global filter or output plugin settings (including
+environment variables and flags) conflict with this mode. Plugins with
+fixed HTTP routes can only register once. Each Telegram output needs its own
+bot token because each instance polls for commands. Managed mode has its
+own routing.
+
+With named outputs, the top-level YAML setting `diagnostic_level` controls
+stderr diagnostics. It accepts `debug`, `info` (default), `warn` or `error`.
+Each log output's `options.level` controls only its event records.
 
 ### Optional managed routing
 
@@ -227,9 +274,10 @@ Explicit false, zero, and empty strings are preserved. Top-level `kupo_url` is a
 fallback only when an input's YAML omits `kupo-url`. Direct Go constructors use
 `WithKupoUrl`. Configuration reload does not reconfigure a running pipeline.
 
-`--output-log-level`, `OUTPUT_LOG_LEVEL`, and `plugins.output.log.level` set
-one logging threshold (default `info`). Event records are INFO-level;
-`warn`/`error` consume them without writing. Application diagnostics use the
+In single-output mode, `--output-log-level`, `OUTPUT_LOG_LEVEL` and
+`plugins.output.log.level` set one logging threshold (default `info`).
+Event records are logged at INFO, so `warn` and `error` consume them
+without writing. Application diagnostics use the
 same threshold on stderr, including with another output plugin. See the
 [log output documentation](../README.md#log-output-plugin) and
 [configuration migration guide](plugin-configuration-migration.md).

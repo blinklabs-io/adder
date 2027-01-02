@@ -15,6 +15,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -50,10 +51,12 @@ var (
 transactions, rollbacks, and governance actions. It uses a plugin-based
 pipeline architecture with configurable inputs, filters, and outputs.
 
-Input plugins:  chainsync (default), mempool, utxorpc
-Output plugins: log (default), webhook, telegram, slack, push, notify, notify-json
-Use --output-log-level error for errors-only logging.
-Filters:        address, asset, policy, pool, drep, event type
+Input plugins:  chainsync (default), mempool, utxorpc, kafka, rabbitmq
+Output plugins include log (default), kafka, rabbitmq, webhook, telegram, slack,
+push, notify and notify-json. Kafka and RabbitMQ inputs require confirming
+outputs. Use log at info or debug level with these inputs.
+Use --output-log-level error to suppress events on other log pipelines.
+Filters:        address, asset, policy, pool, drep, metadata label, event type
 
 Events are also available via the /events WebSocket/SSE API endpoint.`,
 		SilenceUsage: true,
@@ -135,15 +138,20 @@ func run(cmd *cobra.Command) error {
 	if err != nil {
 		return fmt.Errorf("failed to resolve plugin config: %w", err)
 	}
-	if err := validateNotificationInput(resolved, cfg.Input, cfg.Output); err != nil {
-		return err
+	if cfg.Outputs != nil && (cloudAPIOrigin != "" || managedOptions.ConfigDir != "") {
+		return errors.New("named outputs require standalone mode")
+	}
+	if cloudAPIOrigin == "" {
+		if err := validateNotificationInput(resolved, cfg.Input, cfg.Output); err != nil {
+			return err
+		}
 	}
 
 	logOptions, err := resolved.Options(plugin.PluginTypeOutput, "log")
 	if err != nil {
 		return err
 	}
-	level, err := logging.ParseLevel(logOptions.String("level"))
+	level, err := logging.ParseLevel(cmp.Or(cfg.DiagnosticLevel, logOptions.String("level")))
 	if err != nil {
 		return fmt.Errorf("output.log: %w", err)
 	}
@@ -151,6 +159,9 @@ func run(cmd *cobra.Command) error {
 	logger := logging.GetLogger()
 	slog.SetDefault(logger)
 
+	if cloudAPIOrigin != "" {
+		return runCloudManaged(resolved)
+	}
 	if managedOptions.ConfigDir != "" {
 		return runManaged(resolved)
 	}
@@ -182,20 +193,30 @@ func run(cmd *cobra.Command) error {
 	}
 	pipe.AddInput(input)
 
-	// Configure filters
-	for _, filterEntry := range plugin.GetPlugins(plugin.PluginTypeFilter) {
-		filter, err := resolved.New(plugin.PluginTypeFilter, filterEntry.Name)
-		if err != nil {
+	if cfg.Outputs != nil {
+		if err := configureNamedOutputs(pipe, cfg.Outputs, cfg.Input, resolved); err != nil {
 			return err
 		}
-		pipe.AddFilter(filter)
-	}
+	} else {
+		if _, confirmed := input.(plugin.AcknowledgingInput); confirmed {
+			if len(cfg.Plugin["filter"]) != 0 || plugin.HasOverrides(plugin.PluginTypeFilter, cmd.Flags()) {
+				return errors.New("broker inputs require named outputs for filtering")
+			}
+		} else {
+			for _, filterEntry := range plugin.GetPlugins(plugin.PluginTypeFilter) {
+				filter, err := resolved.New(plugin.PluginTypeFilter, filterEntry.Name)
+				if err != nil {
+					return err
+				}
+				pipe.AddFilter(filter)
+			}
+		}
 
-	if err := configureOutput(pipe, cfg.Output, resolved); err != nil {
-		logger.Error("failed to configure output", "error", err)
-		return err
+		if err := configureOutput(pipe, cfg.Output, resolved); err != nil {
+			logger.Error("failed to configure output", "error", err)
+			return err
+		}
 	}
-
 	// Start debug listener
 	if cfg.Debug.ListenPort > 0 {
 		logger.Info(
@@ -337,12 +358,16 @@ func configureOutput(
 	if err != nil {
 		return err
 	}
+	prepareOutput(pipe, output)
+	pipe.AddOutput(output)
+	return nil
+}
+
+func prepareOutput(pipe *pipeline.Pipeline, output plugin.ManagedPlugin) {
 	if registrar, ok := output.(api.APIRouteRegistrar); ok {
 		registrar.RegisterRoutes()
 	}
 	if statusOutput, ok := output.(interface{ SetStatusProvider(func() bool) }); ok {
 		statusOutput.SetStatusProvider(pipe.IsRunning)
 	}
-	pipe.AddOutput(output)
-	return nil
 }

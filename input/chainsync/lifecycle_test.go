@@ -119,21 +119,23 @@ func TestStopCancelsConnectionSetup(t *testing.T) {
 			var server *ouroboros.Connection
 			if phase == "intersection" {
 				entered := make(chan struct{})
+				serverConfig, err := cs.NewConfig(
+					cs.WithFindIntersectFunc(
+						func(ctx cs.CallbackContext, _ []common.Point) (common.Point, cs.Tip, error) {
+							close(entered)
+							<-ctx.ConnectionDoneChan
+							return common.Point{}, cs.Tip{}, errors.New(
+								"closed",
+							)
+						},
+					),
+				)
+				require.NoError(t, err)
 				server, err = ouroboros.New(
 					ouroboros.WithConnection(peer),
 					ouroboros.WithServer(true),
 					ouroboros.WithNetworkMagic(42),
-					ouroboros.WithChainSyncConfig(cs.NewConfig(
-						cs.WithFindIntersectFunc(
-							func(ctx cs.CallbackContext, _ []common.Point) (common.Point, cs.Tip, error) {
-								close(entered)
-								<-ctx.ConnectionDoneChan
-								return common.Point{}, cs.Tip{}, errors.New(
-									"closed",
-								)
-							},
-						),
-					)),
+					ouroboros.WithChainSyncConfig(serverConfig),
 				)
 				require.NoError(t, err)
 				defer func() {

@@ -81,6 +81,12 @@ func (c *filterSet) filterTransactionEvent(te event.TransactionEvent) bool {
 		}
 	}
 
+	if c.hasMetadataLabelFilter {
+		if !c.matchMetadataLabelFilter(te) {
+			return false
+		}
+	}
+
 	// Pool and DRep IDs identify independent actors. When both are configured,
 	// pass transactions involving either followed identity.
 	if c.hasPoolFilter && c.hasDRepFilter {

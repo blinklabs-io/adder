@@ -6,6 +6,7 @@ package managed
 import (
 	"context"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"sync"
@@ -177,4 +178,21 @@ func TestManagedDiagnosticQueueBoundMetadataAndRestart(t *testing.T) {
 	require.NoError(t, r.Stop())
 	require.Zero(t, r.Status().PluginInstances)
 	require.Zero(t, r.Status().RetainedSize)
+}
+
+func TestShaiDisconnectWithBlockedDiagnostics(t *testing.T) {
+	b := newAcceptanceBundle(t)
+	b.publish(t, 1, localCustomer("alice"))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	b.options.ShaiOrigin = srv.URL
+	sink := newHeldDiagnosticSink(b.diagnostics)
+	b.options.Logger = slog.New(slog.NewJSONHandler(sink, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	b.options.ShutdownTimeout = 50 * time.Millisecond
+	r := b.start(t, nil)
+	defer sink.free()
+	awaitDiagnosticSignal(t, sink.entered, "Shai disconnect warning")
+	stopWithHeldDiagnostics(t, r)
 }

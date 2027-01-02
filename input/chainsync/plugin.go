@@ -18,6 +18,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -36,6 +38,12 @@ func init() {
 			Description:        "syncs blocks from a Cardano node using either NtC (node-to-client) or NtN (node-to-node)",
 			NewFromOptionsFunc: newFromOptions,
 			Options: []plugin.PluginOption{
+				{
+					Name:         "blockfrost-url",
+					Type:         plugin.PluginOptionTypeString,
+					Description:  "Blockfrost-compatible API base URL for resolving transaction inputs (including /api/v0)",
+					DefaultValue: "",
+				},
 				{
 					Name:         "kupo-url",
 					Type:         plugin.PluginOptionTypeString,
@@ -105,10 +113,15 @@ func init() {
 					Description:  "number of confirmations required before emitting events",
 					DefaultValue: uint(0),
 				},
+				{Name: "recording-id", Type: plugin.PluginOptionTypeString, DefaultValue: "", Description: "stable ID of the ChainSync recording"},
+				{Name: "recording-topic", Type: plugin.PluginOptionTypeString, DefaultValue: "", Description: "dedicated Kafka topic for full blocks and rollbacks"},
+				{Name: "recording-brokers", Type: plugin.PluginOptionTypeString, DefaultValue: "", Description: "comma-separated Kafka bootstrap host:port addresses"},
+				{Name: "recording-batch-max-bytes", Type: plugin.PluginOptionTypeInt, DefaultValue: defaultRecordingBatchBytes, Description: "maximum uncompressed Kafka batch size for a recording, in bytes"},
+				{Name: "recording-tls", Type: plugin.PluginOptionTypeBool, DefaultValue: false, Description: "use TLS for the Kafka recording producer"},
 				{
 					Name:         "state-path",
 					Type:         plugin.PluginOptionTypeString,
-					Description:  "path to a SQLite database file for persisting the chainsync cursor across restarts; if unset, no cursor is persisted",
+					Description:  "SQLite file for the ChainSync cursor or pending Kafka recording",
 					DefaultValue: "",
 				},
 			},
@@ -116,7 +129,30 @@ func init() {
 	)
 }
 
+func validateResolvers(blockfrost, kupo string) error {
+	if blockfrost == "" {
+		return nil
+	}
+	if kupo != "" {
+		return errors.New("blockfrost-url and kupo-url are mutually exclusive; set chainsync kupo-url to an empty string to override KUPO_URL")
+	}
+	if err := plugin.ValidateHTTPURL(blockfrost); err != nil {
+		return fmt.Errorf("blockfrost-url: %w", err)
+	}
+	u, err := url.Parse(blockfrost)
+	if err != nil || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || !strings.HasSuffix(strings.TrimSuffix(u.EscapedPath(), "/"), "/api/v0") {
+		return errors.New("blockfrost-url requires a base URL ending in /api/v0 without credentials, query or fragment")
+	}
+	if u.Scheme != "https" && !net.ParseIP(u.Hostname()).IsLoopback() {
+		return errors.New("blockfrost-url requires HTTPS or literal loopback HTTP")
+	}
+	return nil
+}
+
 func newFromOptions(values plugin.Options) (plugin.ManagedPlugin, error) {
+	if err := validateResolvers(values.String("blockfrost-url"), values.String("kupo-url")); err != nil {
+		return nil, err
+	}
 	if endpoint := values.String("kupo-url"); endpoint != "" {
 		if err := plugin.ValidateHTTPURL(endpoint); err != nil {
 			return nil, fmt.Errorf("kupo-url: %w", err)
@@ -145,6 +181,7 @@ func newFromOptions(values plugin.Options) (plugin.ManagedPlugin, error) {
 			logging.GetLogger().With("plugin", "input.chainsync"),
 		),
 		WithNetwork(values.String("network")),
+		WithBlockfrostURL(values.String("blockfrost-url")),
 		WithKupoUrl(values.String("kupo-url")),
 		WithNetworkMagic(nm),
 		WithAddress(values.String("address")),
@@ -198,7 +235,13 @@ func newFromOptions(values plugin.Options) (plugin.ManagedPlugin, error) {
 			WithIntersectTip(values.Bool("intersect-tip")),
 		)
 	}
-	if statePath := values.String("state-path"); statePath != "" {
+	recording, err := recordingOptions(values)
+	if err != nil {
+		return nil, err
+	}
+	if recording != nil {
+		opts = append(opts, func(c *ChainSync) { c.kafkaRecording = recording })
+	} else if statePath := values.String("state-path"); statePath != "" {
 		store, err := state.NewSqliteStore(statePath)
 		if err != nil {
 			return nil, fmt.Errorf("state-path: %w", err)

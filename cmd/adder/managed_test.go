@@ -58,3 +58,35 @@ func TestManagedTokenRequiresRestrictedRegularFile(t *testing.T) {
 	_, err = managedToken(dir)
 	require.Error(t, err)
 }
+
+func TestCloudRejectsLocalConfigurationBeforeEnrollment(t *testing.T) {
+	previous := cfg
+	cfg = config.New()
+	t.Cleanup(func() { cfg = previous })
+	resolved, err := plugin.ResolveConfig(map[string]map[string]map[string]any{
+		"input": {"chainsync": {"network": "", "address": "", "socket-path": ""}},
+	}, nil, func(string) (string, bool) { return "", false })
+	require.NoError(t, err)
+	require.ErrorContains(t, runCloudManaged(resolved), "network, address, or socket-path is required")
+	resolved, err = plugin.ResolveConfig(map[string]map[string]map[string]any{
+		"input": {"chainsync": {"network": "", "address": "127.0.0.1:3001"}},
+	}, nil, func(string) (string, bool) { return "", false })
+	require.NoError(t, err)
+	require.ErrorContains(t, runCloudManaged(resolved), "cloud workers require a named ChainSync network")
+	for _, output := range []string{"notify-json", "webhook"} {
+		cfg.Output = output
+		require.ErrorContains(t, runCloudManaged(resolved), "assignments select destinations")
+	}
+}
+
+func TestShaiOriginIndependentOfChainSyncNetwork(t *testing.T) {
+	previous, origin := cfg, managedOptions.ShaiOrigin
+	cfg = config.New()
+	managedOptions.ShaiOrigin = "https://prices.example"
+	t.Cleanup(func() { cfg = previous; managedOptions.ShaiOrigin = origin })
+	for _, options := range []map[string]any{nil, {"network": "preview"}, {"network": "preprod"}, {"network-magic": uint(2)}} {
+		resolved, err := plugin.ResolveConfig(map[string]map[string]map[string]any{"input": {"chainsync": options}}, nil, func(string) (string, bool) { return "", false })
+		require.NoError(t, err)
+		require.NoError(t, validateManagedInput(resolved))
+	}
+}

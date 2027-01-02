@@ -108,3 +108,13 @@ profiled runs as the throughput baseline.
 Adder's debug listener is disabled by default and does not register HTTP
 pprof handlers. These commands use Go's test profiler and open no network
 listener. Do not expose a profiling listener on a public interface.
+
+## Selective delivery from one input
+
+Run `go test ./pipeline -run '^$' -bench '^BenchmarkSelectiveDelivery$' -benchmem`.
+Each operation submits one event from a repeating 100-transaction fixture
+and waits for the observer and every selected output. Compare the ordinary
+one-output baseline with 1, 10 and 100 destinations selecting none, one in
+ten or all events. Time and allocations are per input. The deliveries/s
+metric counts completed sends to matching consumers. A final rollback
+serves as a barrier to verify that rejected events did not reach any output.

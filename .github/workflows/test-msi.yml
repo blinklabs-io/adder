@@ -44,7 +44,7 @@ jobs:
       - name: Set up MSYS2 MinGW64 (amd64 CGO for Fyne)
         if: env.WINDOWS_ARCH == 'amd64'
         id: msys2-amd64
-        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0 https://github.com/msys2/setup-msys2/releases/tag/v2.34.0
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0 https://github.com/msys2/setup-msys2/releases/tag/v2.35.0
         with:
           msystem: MINGW64
           update: true
@@ -54,7 +54,7 @@ jobs:
       - name: Set up MSYS2 CLANGARM64 (arm64 CGO for Fyne)
         if: env.WINDOWS_ARCH == 'arm64'
         id: msys2-arm64
-        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0 https://github.com/msys2/setup-msys2/releases/tag/v2.34.0
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0 https://github.com/msys2/setup-msys2/releases/tag/v2.35.0
         with:
           msystem: CLANGARM64
           update: true

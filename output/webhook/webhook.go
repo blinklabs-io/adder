@@ -33,6 +33,8 @@ import (
 	"github.com/blinklabs-io/adder/event"
 	"github.com/blinklabs-io/adder/internal/explorer"
 	"github.com/blinklabs-io/adder/internal/logging"
+	"github.com/blinklabs-io/adder/internal/slackfmt"
+	"github.com/blinklabs-io/adder/internal/txfmt"
 	"github.com/blinklabs-io/adder/internal/version"
 	"github.com/blinklabs-io/adder/plugin"
 	"github.com/blinklabs-io/adder/state"
@@ -103,6 +105,14 @@ func (w *WebhookOutput) StartContext(ctx context.Context) error {
 }
 
 func (w *WebhookOutput) start(ctx context.Context) error {
+	if w.format == "telegram" {
+		if err := validateTelegramOptions(w.skipVerify, w.username, w.password); err != nil {
+			return err
+		}
+		if _, _, err := telegramTarget(w.url); err != nil {
+			return err
+		}
+	}
 	logger := logging.GetLogger()
 	logger.Info("starting webhook server")
 	if w.statePath != "" {
@@ -152,6 +162,11 @@ func (w *WebhookOutput) processEvent(ctx context.Context, doneChan <-chan struct
 	}
 	context := evt.Context
 	switch evt.Type {
+	case event.TypePriceThreshold, event.TypePriceSpread:
+		if _, ok := payload.(event.MarketAlert); !ok {
+			w.reportError(logger, unexpectedPayloadErr(evt.Type, payload))
+			return
+		}
 	case event.TypeBlock:
 		if context == nil {
 			w.reportError(
@@ -265,6 +280,29 @@ func formatWebhook(e *event.Event, format string) ([]byte, error) {
 	var data []byte
 	var err error
 	switch format {
+	case "slack", "telegram":
+		if e.Type == event.TypePriceThreshold || e.Type == event.TypePriceSpread {
+			alert, ok := e.Payload.(event.MarketAlert)
+			if !ok {
+				return nil, unexpectedPayloadErr(e.Type, e.Payload)
+			}
+			title, fields := marketNotification(alert)
+			var text strings.Builder
+			text.WriteString(title)
+			for _, field := range fields {
+				fmt.Fprintf(&text, "\n%s: %s", field.Name, field.Value)
+			}
+			return json.Marshal(map[string]string{"text": text.String()})
+		}
+		render := slackfmt.Text
+		if format == "telegram" {
+			render = telegramText
+		}
+		text, err := render(*e)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(map[string]string{"text": text})
 	case "discord":
 		var dwe DiscordWebhookEvent
 		var dme DiscordMessageEmbed
@@ -293,10 +331,12 @@ func formatWebhook(e *event.Event, format string) ([]byte, error) {
 				Name:  "Block Hash",
 				Value: be.BlockHash,
 			})
-			dmefs = append(dmefs, &DiscordMessageEmbedField{
-				Name:  "Issuer Vkey",
-				Value: be.IssuerVkey,
-			})
+			if be.IssuerVkey != "" {
+				dmefs = append(dmefs, &DiscordMessageEmbedField{
+					Name:  "Issuer Vkey",
+					Value: be.IssuerVkey,
+				})
+			}
 			baseURL := getBaseURL(bc.NetworkMagic)
 			dme.URL = fmt.Sprintf("%s/block/%s", baseURL, be.BlockHash)
 		case event.TypeRollback:
@@ -309,10 +349,12 @@ func formatWebhook(e *event.Event, format string) ([]byte, error) {
 				Name:  "Slot Number",
 				Value: strconv.FormatUint(be.SlotNumber, 10),
 			})
-			dmefs = append(dmefs, &DiscordMessageEmbedField{
-				Name:  "Block Hash",
-				Value: be.BlockHash,
-			})
+			if be.BlockHash != "" {
+				dmefs = append(dmefs, &DiscordMessageEmbedField{
+					Name:  "Block Hash",
+					Value: be.BlockHash,
+				})
+			}
 		case event.TypeTransaction:
 			te, ok := e.Payload.(event.TransactionEvent)
 			if !ok {
@@ -321,6 +363,13 @@ func formatWebhook(e *event.Event, format string) ([]byte, error) {
 			tc, ok := e.Context.(event.TransactionContext)
 			if !ok {
 				return nil, unexpectedContextErr(e.Type, e.Context)
+			}
+			if labels, watched := e.MatchedFilters(); labels != "" {
+				details, err := txfmt.Summarize(tc, te, watched)
+				if err == nil {
+					return managedDiscordTransaction(tc, te, labels, details)
+				}
+				// Custom networks and synthetic IDs keep the original embed.
 			}
 			dme.Title = "New Cardano Transaction"
 			dmefs = append(dmefs, &DiscordMessageEmbedField{
@@ -381,6 +430,12 @@ func formatWebhook(e *event.Event, format string) ([]byte, error) {
 			})
 			baseURL := getBaseURL(gc.NetworkMagic)
 			dme.URL = fmt.Sprintf("%s/tx/%s", baseURL, gc.TransactionHash)
+		case event.TypePriceThreshold, event.TypePriceSpread:
+			alert, ok := e.Payload.(event.MarketAlert)
+			if !ok {
+				return nil, unexpectedPayloadErr(e.Type, e.Payload)
+			}
+			dme.Title, dmefs = marketNotification(alert)
 		default:
 			dwe.Content = fmt.Sprintf("%v", e.Payload)
 		}
@@ -399,6 +454,40 @@ func formatWebhook(e *event.Event, format string) ([]byte, error) {
 		}
 	}
 	return data, nil
+}
+
+func managedDiscordTransaction(ctx event.TransactionContext, tx event.TransactionEvent, labels string, details txfmt.Summary) ([]byte, error) {
+	type embed struct {
+		DiscordMessageEmbed
+		Description string `json:"description,omitempty"`
+	}
+	// Keep user-supplied labels within one literal code span.
+	label := "\x60" + strings.ReplaceAll(labels, "\x60", "′") + "\x60"
+	msg := embed{
+		DiscordMessageEmbed: DiscordMessageEmbed{
+			URL:   details.Explorer,
+			Title: "New Cardano Transaction",
+			Fields: []*DiscordMessageEmbedField{
+				{Name: "Filter", Value: label},
+				{Name: "Network", Value: details.Network},
+			},
+		},
+		Description: strings.ReplaceAll(details.Movement, "*", "**"),
+	}
+	if details.BetweenWatched {
+		msg.Title = "Transfer between watched addresses"
+		msg.Description += "\nThe only cost was the **" + details.Fee + "** network fee."
+	} else {
+		msg.Fields = append(msg.Fields,
+			&DiscordMessageEmbedField{Name: "Fee", Value: details.Fee},
+			&DiscordMessageEmbedField{Name: "Inputs", Value: strconv.Itoa(len(tx.Inputs))},
+			&DiscordMessageEmbedField{Name: "Outputs", Value: strconv.Itoa(len(tx.Outputs))},
+			&DiscordMessageEmbedField{Name: "Block Number", Value: strconv.FormatUint(ctx.BlockNumber, 10)},
+			&DiscordMessageEmbedField{Name: "Slot Number", Value: strconv.FormatUint(ctx.SlotNumber, 10)},
+			&DiscordMessageEmbedField{Name: "Transaction Hash", Value: ctx.TransactionHash},
+		)
+	}
+	return json.Marshal(map[string][]embed{"embeds": {msg}})
 }
 
 // FormatDiscord formats an event as a Discord message using the existing webhook layout.
@@ -500,6 +589,21 @@ func (w *WebhookOutput) sendWebhookData(ctx context.Context, eventType string, d
 		parsedURL.Host == "" {
 		return deliveryAttempt{err: errors.New("invalid webhook URL")}
 	}
+	target := w.url
+	if w.format == "telegram" {
+		var chat string
+		if err := validateTelegramOptions(w.skipVerify, w.username, w.password); err != nil {
+			return deliveryAttempt{err: err}
+		}
+		target, chat, err = telegramTarget(target)
+		if err != nil {
+			return deliveryAttempt{err: err}
+		}
+		data, err = telegramBody(data, chat)
+		if err != nil {
+			return deliveryAttempt{err: err}
+		}
+	}
 	// Setup request
 	if w.httpClient == nil {
 		var cancel context.CancelFunc
@@ -509,7 +613,7 @@ func (w *WebhookOutput) sendWebhookData(ctx context.Context, eventType string, d
 	req, err := http.NewRequestWithContext(
 		ctx,
 		http.MethodPost,
-		w.url,
+		target,
 		bytes.NewReader(data),
 	)
 	if err != nil {
@@ -562,6 +666,15 @@ func (w *WebhookOutput) sendWebhookData(ctx context.Context, eventType string, d
 	if w.httpClient != nil {
 		client = w.httpClient
 	}
+	if w.format == "telegram" {
+		// Keep the token and alert on the configured endpoint even with an injected client.
+		if tr, ok := client.Transport.(*http.Transport); ok && tr.TLSClientConfig != nil && tr.TLSClientConfig.InsecureSkipVerify {
+			return deliveryAttempt{err: errors.New("cannot disable TLS verification for Telegram")}
+		}
+		restricted := *client
+		restricted.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &restricted
+	}
 	// Send payload
 	// #nosec G704 -- Webhook URL is user-configured and intentionally allowed.
 	started := time.Now()
@@ -577,10 +690,11 @@ func (w *WebhookOutput) sendWebhookData(ctx context.Context, eventType string, d
 		}
 	}()
 	if err != nil {
-		return deliveryAttempt{
-			err:       err,
-			retryable: !permanentTransportError(err) && !errors.Is(err, errRedirectDropsBody),
+		retry := !permanentTransportError(err) && !errors.Is(err, errRedirectDropsBody)
+		if w.format == "telegram" {
+			err = errors.New("failed to send Telegram request")
 		}
+		return deliveryAttempt{err: err, retryable: retry}
 	}
 	if resp == nil {
 		return deliveryAttempt{
@@ -593,8 +707,23 @@ func (w *WebhookOutput) sendWebhookData(ctx context.Context, eventType string, d
 	}
 	defer resp.Body.Close()
 
-	// Response content is diagnostic only; cap work and avoid retaining it.
-	responseSize, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	// Telegram confirms delivery in the Bot API envelope. Never include the
+	// provider's response or token-bearing path in an error.
+	body := &io.LimitedReader{R: resp.Body, N: 1 << 20}
+	retryAfter := resp.Header.Get("Retry-After")
+	if w.format == "telegram" && resp.StatusCode == http.StatusTooManyRequests && retryAfter == "" {
+		retryAfter = TelegramRetryAfter(body)
+	}
+	if w.format == "telegram" && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		var result struct {
+			OK bool `json:"ok"`
+		}
+		if err := json.NewDecoder(body).Decode(&result); err != nil || !result.OK {
+			return deliveryAttempt{err: errors.New("missing Telegram sendMessage confirmation")}
+		}
+	}
+	_, _ = io.Copy(io.Discard, body)
+	responseSize := (1 << 20) - body.N
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		status := resp.StatusCode
@@ -603,7 +732,7 @@ func (w *WebhookOutput) sendWebhookData(ctx context.Context, eventType string, d
 			retryable: status == http.StatusRequestTimeout ||
 				status == http.StatusTooManyRequests ||
 				status >= 500,
-			retryAfter: resp.Header.Get("Retry-After"),
+			retryAfter: retryAfter,
 		}
 	}
 

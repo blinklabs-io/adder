@@ -110,16 +110,22 @@ func (r *Router) reloadConfig(parent context.Context, id string, expected uint64
 	if err != nil {
 		return result, err
 	}
-	nextHistory, historyWeight, err := advanceHistory(r.history, prepared, r.options)
+	var limits map[string]map[string]uint8
+	if r.cloud != nil && r.cloud.local != nil {
+		if bundle := r.cloud.bundle.Load(); bundle != nil {
+			limits = bundle.LocalTests
+		}
+	}
+	nextHistory, historyWeight, err := advanceHistory(r.history, prepared, limits, r.options)
 	if err != nil {
 		return result, err
 	}
 	historyDelta := historyWeight - r.historyWeight
-	if !r.reserve(historyDelta) {
+	if historyDelta > 0 && !r.reserve(historyDelta) {
 		return result, errors.New("revision history budget exceeded")
 	}
 	defer func() {
-		if err != nil {
+		if err != nil && historyDelta > 0 {
 			r.releaseMemory(historyDelta)
 		}
 	}()
@@ -219,6 +225,17 @@ func (r *Router) reloadConfig(parent context.Context, id string, expected uint64
 		r.mu.Unlock()
 		return result, errStopped
 	}
+	// Heartbeats publish the desired generation under the same lock as dispatch.
+	if r.cloud != nil {
+		if !r.cloud.canDeliver() {
+			r.mu.Unlock()
+			return result, errCloudLeaseEnded
+		}
+		if manifest.Generation < r.cloud.desired.Load() {
+			r.mu.Unlock()
+			return result, errCloudSuperseded
+		}
+	}
 	r.groupMu.Lock()
 	for authority, interval := range intervals {
 		if group := r.groups[authority]; group != nil {
@@ -235,6 +252,9 @@ func (r *Router) reloadConfig(parent context.Context, id string, expected uint64
 	for customer, lane := range r.lanes {
 		if id != "" && id != customer {
 			continue
+		}
+		if r.cloud != nil && r.cloud.local != nil && (prepared[customer] == nil || staged[customer] != nil) {
+			r.cloud.local.retire(r, customer, lane.active)
 		}
 		if prepared[customer] == nil {
 			for _, d := range lane.active.destinations {
@@ -277,6 +297,12 @@ func (r *Router) reloadConfig(parent context.Context, id string, expected uint64
 	result = ReloadResult{Generation: manifest.Generation, Revisions: map[string]uint64{}, Cutover: cutover}
 	for customer, configuration := range prepared {
 		result.Revisions[customer] = configuration.config.Revision
+	}
+	if r.cloud != nil && r.cloud.local != nil {
+		r.cloud.local.configure(r, prepared, limits)
+	}
+	if historyDelta < 0 {
+		r.releaseMemory(-historyDelta)
 	}
 	for customer, next := range staged {
 		for _, rule := range next.prepared.rules {

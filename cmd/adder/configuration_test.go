@@ -58,18 +58,38 @@ func TestRegisteredFactories(t *testing.T) {
 			t.Run(
 				plugin.PluginTypeName(kind)+"/"+entry.Name,
 				func(t *testing.T) {
-					p, err := entry.New(overrides[entry.Name])
+					values := overrides[entry.Name]
+					if kind == plugin.PluginTypeInput && entry.Name == "kafka" {
+						values = map[string]any{"group": "test"}
+					}
+					if kind == plugin.PluginTypeInput && entry.Name == "rabbitmq" {
+						values = map[string]any{"queue": "test"}
+					}
+					p, err := entry.New(values)
 					require.NoError(t, err)
 					require.NotNil(t, p)
 					require.Equal(t, kind, p.Role())
 					require.Nil(t, p.InputChan())
 					require.Nil(t, p.OutputChan())
-					other, err := entry.New(overrides[entry.Name])
+					other, err := entry.New(values)
 					require.NoError(t, err)
 					require.NotSame(t, p, other)
 				},
 			)
 		}
+	}
+}
+
+func TestRegisteredBrokerInputs(t *testing.T) {
+	for name, options := range map[string]map[string]any{
+		"kafka":    {"group": "reports"},
+		"rabbitmq": {"queue": "reports"},
+	} {
+		source, err := plugin.GetPlugin(plugin.PluginTypeInput, name, options)
+		if err != nil {
+			t.Fatalf("CLI cannot construct %s input: %v", name, err)
+		}
+		require.Implements(t, (*plugin.AcknowledgingInput)(nil), source)
 	}
 }
 

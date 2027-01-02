@@ -19,3 +19,14 @@ func mustConfiguredPlugin(
 	require.NoError(t, err)
 	return p
 }
+
+func TestTelegramConfiguration(t *testing.T) {
+	const endpoint = "https://api.telegram.org/botfixture/sendMessage?chat_id=42"
+	mustConfiguredPlugin(t, map[string]any{"format": "telegram", "url": endpoint})
+	for key, value := range map[string]any{"url": "https://example.com", "tls-skip-verify": true, "username": "user", "password": "secret", "format": "unknown"} {
+		values := map[string]any{"format": "telegram", "url": endpoint}
+		values[key] = value
+		_, err := plugin.GetPlugin(plugin.PluginTypeOutput, "webhook", values)
+		require.Error(t, err, key)
+	}
+}
