@@ -209,8 +209,10 @@ func TestMSKReplayDenied(t *testing.T) {
 	b := newMSKBroker(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	cfg := kafka.Config{Brokers: b.ListenAddrs(), Group: "worker", Topic: "feed", TLS: true, MSKIAM: true,
-		Replay: &kafka.ReplayConfig{RecordingID: "chain", StatePath: filepath.Join(t.TempDir(), "worker.db")}}
+	cfg := kafka.Config{
+		Brokers: b.ListenAddrs(), Group: "worker", Topic: "feed", TLS: true, MSKIAM: true,
+		Replay: &kafka.ReplayConfig{RecordingID: "chain", StatePath: filepath.Join(t.TempDir(), "worker.db")},
+	}
 	var applied []uint64
 	var restored string
 	cfg.Replay.Apply = func(_ context.Context, previous []byte, r chainsync.Record, _ []event.Event) ([]byte, error) {
@@ -230,8 +232,10 @@ func TestMSKReplayDenied(t *testing.T) {
 	}
 	publish := func(seq uint64, kind string) {
 		t.Helper()
-		raw, err := cbor.Encode(&chainsync.Record{Version: chainsync.RecordVersion, RecordingID: "chain", NetworkMagic: 42,
-			Sequence: seq, Kind: kind, UnixNano: 123})
+		raw, err := cbor.Encode(&chainsync.Record{
+			Version: chainsync.RecordVersion, RecordingID: "chain", NetworkMagic: 42,
+			Sequence: seq, Kind: kind, UnixNano: 123,
+		})
 		require.NoError(t, err)
 		require.NoError(t, b.probe.ProduceSync(ctx, &kgo.Record{Value: raw}).FirstErr())
 	}
