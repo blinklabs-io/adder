@@ -136,10 +136,10 @@ func (cfg *kafkaRecording) publisher(client *kgo.Client) func(context.Context, [
 	connected := false
 	return func(ctx context.Context, raw []byte) error {
 		if !connected {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, recordingTimeout)
-			defer cancel()
-			if err := client.Ping(ctx); err != nil {
+			probe, cancel := context.WithTimeout(ctx, recordingTimeout)
+			err := client.Ping(probe)
+			cancel()
+			if err != nil {
 				return fmt.Errorf("connect MSK recording producer: %w", err)
 			}
 			connected = true

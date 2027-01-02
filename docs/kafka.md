@@ -61,8 +61,8 @@ needs IAM. Omit `username` and `password`. TLS and IAM default to off.
 Adder uses the [AWS SDK for Go default credential chain](https://docs.aws.amazon.com/sdk-for-go/v2/developer-guide/configure-gosdk.html).
 Each [franz-go IAM authentication](https://pkg.go.dev/github.com/twmb/franz-go/pkg/sasl/aws#ManagedStreamingIAM)
 asks the SDK for current credentials, so a role can renew temporary sessions
-on reconnect. A stopped replay worker needs the same group, recording ID
-and checkpoint store to resume after access is restored.
+on reconnect. To resume replay after restoring access, keep the same topic,
+consumer group, recording ID and checkpoint store.
 
 ## Consuming published events
 
