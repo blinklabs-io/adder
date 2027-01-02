@@ -1,7 +1,7 @@
 # Kafka output
 
 The `kafka` output publishes selected Adder events as JSON to one Kafka topic
-using [franz-go v1.22.3](https://github.com/twmb/franz-go/releases/tag/v1.22.3).
+using [franz-go](https://github.com/twmb/franz-go).
 Create the topic before starting Adder.
 
 ```yaml
@@ -47,6 +47,23 @@ to inspect the produce request, topic ID, key, JSON value, and `acks=-1`.
 
 See [two independent applications](broker-consumers.md) for a shared transaction and rollback feed.
 
+## Amazon MSK IAM
+
+For an IAM-enabled Amazon MSK cluster, use its IAM bootstrap brokers and
+set `tls: true` and `msk-iam: true` on each Kafka input or output that
+needs IAM. Omit `username` and `password`. TLS and IAM default to off.
+
+| Client | CLI flags | Go configuration |
+| --- | --- | --- |
+| Consumer or ChainSync replay | `--input-kafka-tls --input-kafka-msk-iam` | Set `TLS` and `MSKIAM` on `input/kafka.Config`. |
+| Producer | `--output-kafka-tls --output-kafka-msk-iam` | Pass `WithTLS(true)` and `WithMSKIAM(true)` to `output/kafka.New`. |
+
+Adder uses the [AWS SDK for Go default credential chain](https://docs.aws.amazon.com/sdk-for-go/v2/developer-guide/configure-gosdk.html).
+Each [franz-go IAM authentication](https://pkg.go.dev/github.com/twmb/franz-go/pkg/sasl/aws#ManagedStreamingIAM)
+asks the SDK for current credentials, so a role can renew temporary sessions
+on reconnect. To resume replay after restoring access, keep the same topic,
+consumer group, recording ID and checkpoint store.
+
 ## Consuming published events
 
 For an independent worker, configure a Kafka input with its own consumer
@@ -69,7 +86,7 @@ outputs:
       - type: input.rollback
 ```
 
-Use `tls`, `username` and `password` as on the output. A group with no
+Use the same TLS and authentication options as on the output. A group with no
 prior offsets starts at the earliest retained record. An expired committed
 offset, malformed record, unsupported event type or handler failure stops
 consumption. Inspect the reported partition and offset before restarting.

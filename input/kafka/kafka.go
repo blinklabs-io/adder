@@ -29,7 +29,15 @@ type Config struct {
 	Username string
 	Password string
 	TLS      bool
+	MSKIAM   bool // Use Amazon MSK IAM with TLS and the default AWS credential chain.
 	Replay   *ReplayConfig
+}
+
+func (cfg Config) auth() kafkaconfig.Auth {
+	return kafkaconfig.Auth{
+		Username: cfg.Username, Password: cfg.Password,
+		TLS: cfg.TLS, MSKIAM: cfg.MSKIAM,
+	}
 }
 
 // Input delivers each batch in fetch order and commits only after processing.
@@ -42,7 +50,7 @@ type Input struct {
 
 // New validates configuration without starting a consumer.
 func New(cfg Config) (*Input, error) {
-	if err := kafkaconfig.Validate(cfg.Brokers, cfg.Topic, cfg.Username, cfg.Password, cfg.TLS); err != nil {
+	if err := cfg.auth().Validate(cfg.Brokers, cfg.Topic); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(cfg.Group) == "" {
@@ -89,12 +97,15 @@ func (i *Input) start(ctx context.Context) error {
 	if i.handle == nil {
 		return errors.New("a Kafka input requires a delivery handler")
 	}
+	cfg := i.cfg
+	opts, err := cfg.auth().Options(ctx, cfg.Brokers)
+	if err != nil {
+		return err
+	}
 	// Keep the client alive briefly after poll cancellation so a healthy
 	// coordinator can reassign partitions without waiting for session expiry.
 	clientCtx, stopClient := context.WithCancel(context.WithoutCancel(ctx))
 	rebalance := make(chan struct{}, 1)
-	cfg := i.cfg
-	opts := kafkaconfig.Options(cfg.Brokers, cfg.Username, cfg.Password, cfg.TLS)
 	opts = append(opts,
 		kgo.WithContext(clientCtx),
 		kgo.ConsumerGroup(cfg.Group),

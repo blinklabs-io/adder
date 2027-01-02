@@ -14,6 +14,7 @@ import (
 	"github.com/blinklabs-io/adder/plugin"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kfake"
+	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
@@ -135,6 +136,46 @@ func TestStopCancelsInFlightProduce(t *testing.T) {
 	}
 }
 
+type queuedRecord chan struct{}
+
+func (q queuedRecord) OnProduceRecordPartitioned(*kgo.Record, int32) {
+	close(q)
+}
+
+func TestStopReleasesBufferedProduce(t *testing.T) {
+	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, "feed"))
+	require.NoError(t, err)
+	t.Cleanup(cluster.Close)
+	o := New()
+	queued := make(queuedRecord)
+	err = o.StartRun(t.Context(), plugin.BaseConfig{HasInput: true}, func(ctx context.Context) error {
+		// Hold the record after partitioning, before any request is in flight.
+		// A disconnected producer can be stopped in exactly this state.
+		client, err := kgo.NewClient(kgo.WithContext(ctx), kgo.SeedBrokers(cluster.ListenAddrs()...),
+			kgo.DefaultProduceTopic("feed"), kgo.ManualFlushing(), kgo.WithHooks(queued),
+			kgo.AllowIdempotentProduceCancellation())
+		if err != nil {
+			return err
+		}
+		return o.run(ctx, client)
+	}, o.hooks())
+	require.NoError(t, err)
+	o.InputChan() <- event.New(event.TypeRollback, time.Now(), nil, event.RollbackEvent{SlotNumber: 1})
+	select {
+	case <-queued:
+	case <-time.After(5 * time.Second):
+		t.Fatal("producer never queued the record")
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- o.Stop() }()
+	select {
+	case err := <-stopped:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop waited for a buffered record that only client.Close can release")
+	}
+}
+
 func TestFactoryRejectsInvalidConfiguration(t *testing.T) {
 	for _, tc := range []struct {
 		values  map[string]any
@@ -146,6 +187,10 @@ func TestFactoryRejectsInvalidConfiguration(t *testing.T) {
 		{map[string]any{"topic": ""}, "topic"},
 		{map[string]any{"username": "user"}, "password"},
 		{map[string]any{"username": "user", "password": "secret"}, "tls"},
+		{map[string]any{"msk-iam": true}, "tls must be enabled for MSK IAM"},
+		{map[string]any{"msk-iam": true, "tls": true, "username": "user"}, "msk-iam cannot be combined"},
+		{map[string]any{"msk-iam": true, "tls": true, "password": "secret"}, "msk-iam cannot be combined"},
+		{map[string]any{"msk-iam": true, "tls": true, "username": "user", "password": "secret"}, "msk-iam cannot be combined"},
 		{map[string]any{"event-types": "unknown"}, "event type"},
 		{map[string]any{"event-types": ""}, "event-types"},
 	} {
@@ -156,4 +201,12 @@ func TestFactoryRejectsInvalidConfiguration(t *testing.T) {
 			require.NotContains(t, err.Error(), "secret")
 		}
 	}
+}
+
+func TestKafkaOutputMSKIAMConfiguration(t *testing.T) {
+	t.Setenv("AWS_MAX_ATTEMPTS", "invalid")
+	out, err := plugin.GetPlugin(plugin.PluginTypeOutput, "kafka", map[string]any{"msk-iam": true, "tls": true})
+	require.NoError(t, err)
+	require.ErrorContains(t, out.StartContext(t.Context()), "load AWS configuration")
+	require.NoError(t, out.Stop())
 }

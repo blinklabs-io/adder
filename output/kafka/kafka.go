@@ -29,13 +29,12 @@ var eventNames = map[string]string{
 // Output publishes selected events to one Kafka topic.
 type Output struct {
 	plugin.Base
-	brokers            []string
-	topic              string
-	username, password string
-	tls                bool
-	selected           map[string]bool
-	client             *kgo.Client
-	timeout            time.Duration
+	brokers  []string
+	topic    string
+	auth     kafkaconfig.Auth
+	selected map[string]bool
+	client   *kgo.Client
+	timeout  time.Duration
 }
 
 type Option func(*Output)
@@ -45,9 +44,14 @@ func WithBrokers(v ...string) Option {
 }
 func WithTopic(v string) Option { return func(o *Output) { o.topic = v } }
 func WithCredentials(username, password string) Option {
-	return func(o *Output) { o.username, o.password = username, password }
+	return func(o *Output) { o.auth.Username, o.auth.Password = username, password }
 }
-func WithTLS(v bool) Option { return func(o *Output) { o.tls = v } }
+func WithTLS(v bool) Option { return func(o *Output) { o.auth.TLS = v } }
+
+// WithMSKIAM enables Amazon MSK IAM using the default AWS credential chain.
+// Enable TLS and omit WithCredentials when using IAM.
+func WithMSKIAM(v bool) Option { return func(o *Output) { o.auth.MSKIAM = v } }
+
 func WithEventTypes(v map[string]bool) Option {
 	return func(o *Output) {
 		o.selected = make(map[string]bool, len(v))
@@ -72,18 +76,27 @@ func New(opts ...Option) *Output {
 func (o *Output) Role() plugin.PluginType { return plugin.PluginTypeOutput }
 func (o *Output) Start() error            { return o.StartContext(context.Background()) }
 func (o *Output) StartContext(ctx context.Context) error {
-	return o.StartRun(ctx, plugin.BaseConfig{HasInput: true}, o.start, plugin.ShutdownHooks{AfterWait: o.close})
+	return o.StartRun(ctx, plugin.BaseConfig{HasInput: true}, o.start, o.hooks())
+}
+
+func (o *Output) hooks() plugin.ShutdownHooks {
+	// Canceling the client context can stop the sender with records still
+	// buffered. Close releases those promises before waiting for ProduceSync.
+	return plugin.ShutdownHooks{BeforeWait: o.close}
 }
 
 func (o *Output) validate() error {
-	return kafkaconfig.Validate(o.brokers, o.topic, o.username, o.password, o.tls)
+	return o.auth.Validate(o.brokers, o.topic)
 }
 
 func (o *Output) start(ctx context.Context) error {
 	if err := o.validate(); err != nil {
 		return err
 	}
-	opts := kafkaconfig.Options(o.brokers, o.username, o.password, o.tls)
+	opts, err := o.auth.Options(ctx, o.brokers)
+	if err != nil {
+		return err
+	}
 	opts = append(opts,
 		kgo.WithContext(ctx),
 		kgo.DefaultProduceTopic(o.topic), kgo.RequiredAcks(kgo.AllISRAcks()),
@@ -95,6 +108,10 @@ func (o *Output) start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("configure Kafka producer: %w", err)
 	}
+	return o.run(ctx, client)
+}
+
+func (o *Output) run(ctx context.Context, client *kgo.Client) error {
 	o.client = client
 	pingCtx, cancel := context.WithTimeout(ctx, o.timeout)
 	defer cancel()
@@ -114,7 +131,7 @@ func (o *Output) start(ctx context.Context) error {
 					return
 				}
 				if o.selected[evt.Type] {
-					if err := o.publish(ctx, evt); err != nil && ctx.Err() == nil {
+					if err := o.publish(ctx, client, evt); err != nil && ctx.Err() == nil {
 						o.reportError(err)
 					}
 				}
@@ -124,14 +141,14 @@ func (o *Output) start(ctx context.Context) error {
 	return nil
 }
 
-func (o *Output) publish(ctx context.Context, evt event.Event) error {
+func (o *Output) publish(ctx context.Context, client *kgo.Client, evt event.Event) error {
 	data, err := json.Marshal(evt)
 	if err != nil {
 		return fmt.Errorf("encode Kafka event: %w", err)
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, o.timeout)
 	defer cancel()
-	_, err = o.client.ProduceSync(requestCtx, &kgo.Record{
+	_, err = client.ProduceSync(requestCtx, &kgo.Record{
 		Key: []byte("adder.events"), Value: data,
 	}).First()
 	if err != nil {
@@ -148,7 +165,7 @@ func (o *Output) close() error {
 	return nil
 }
 
-func (o *Output) Stop() error { return o.Shutdown(plugin.ShutdownHooks{AfterWait: o.close}) }
+func (o *Output) Stop() error { return o.Shutdown(o.hooks()) }
 
 func (o *Output) reportError(err error) {
 	logger := o.Logger()

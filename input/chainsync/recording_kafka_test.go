@@ -178,6 +178,23 @@ func createRecordingTopic(t *testing.T, brokers []string, topic string) {
 	})
 }
 
+func TestMSKRecordingConfiguration(t *testing.T) {
+	cfg := map[string]any{"recording-msk-iam": true}
+	_, err := plugin.GetPlugin(plugin.PluginTypeInput, "chainsync", cfg)
+	require.ErrorContains(t, err, "recording-id, recording-topic and recording-brokers")
+
+	cfg["recording-id"] = "feed"
+	cfg["recording-topic"] = "operations"
+	cfg["recording-brokers"] = "127.0.0.1:9098"
+	cfg["state-path"] = filepath.Join(t.TempDir(), "feed.sqlite")
+	_, err = plugin.GetPlugin(plugin.PluginTypeInput, "chainsync", cfg)
+	require.ErrorContains(t, err, "recording-tls must be enabled for MSK IAM")
+
+	cfg["recording-tls"] = true
+	_, err = plugin.GetPlugin(plugin.PluginTypeInput, "chainsync", cfg)
+	require.NoError(t, err)
+}
+
 func TestKafkaRecordingConfiguration(t *testing.T) {
 	config := map[string]any{
 		"recording-id":      "feed",
@@ -215,7 +232,8 @@ func TestKafkaRecordingConfiguration(t *testing.T) {
 	c := mustConfiguredPlugin(t, config).(*ChainSync)
 	require.Nil(t, c.stateStore)
 	require.NotNil(t, c.kafkaRecording)
-	require.True(t, c.kafkaRecording.tls)
+	require.True(t, c.kafkaRecording.auth.TLS)
+	require.False(t, c.kafkaRecording.auth.MSKIAM)
 	require.Equal(t, int32(16<<20), c.kafkaRecording.batchBytes)
 	for _, size := range []int{512, 100 << 20} {
 		cfg := maps.Clone(config)
@@ -275,6 +293,38 @@ func TestKafkaRecordingConfiguration(t *testing.T) {
 	if marker.Kind != RecordStart || marker.RecordingID != "feed" {
 		t.Fatalf("expected a start marker for feed, got %q for %q", marker.Kind, marker.RecordingID)
 	}
+}
+
+type publishDeadline chan time.Time
+
+func (d publishDeadline) OnProduceRecordBuffered(r *kgo.Record) {
+	deadline, _ := r.Context.Deadline()
+	d <- deadline
+}
+
+func TestRecordingProbePreservesPublishTimeout(t *testing.T) {
+	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, "feed"))
+	require.NoError(t, err)
+	t.Cleanup(cluster.Close)
+	probe := make(chan time.Time, 1)
+	cluster.ControlKey(int16(kmsg.Metadata), func(req kmsg.Request) (kmsg.Response, error, bool) {
+		if topics := req.(*kmsg.MetadataRequest).Topics; topics != nil && len(topics) == 0 {
+			probe <- time.Now()
+			cluster.DropControl()
+		}
+		return nil, nil, false
+	})
+	deadlines := make(publishDeadline, 1)
+	client, err := kgo.NewClient(kgo.SeedBrokers(cluster.ListenAddrs()...), kgo.WithHooks(deadlines))
+	require.NoError(t, err)
+	defer client.Close()
+	cfg := kafkaRecording{topic: "feed"}
+	cfg.auth.MSKIAM = true
+	require.NoError(t, cfg.publisher(client)(t.Context(), []byte("pending")))
+	// The write must have its full budget even if the probe was slow.
+	require.Len(t, probe, 1)
+	require.Len(t, deadlines, 1)
+	require.GreaterOrEqual(t, (<-deadlines).Sub(<-probe), 10*time.Second, "the IAM probe shortened the first publish deadline")
 }
 
 func TestKafkaPublisherRejectsUnconfirmedAcks(t *testing.T) {

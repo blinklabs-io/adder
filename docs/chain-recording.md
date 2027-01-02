@@ -81,9 +81,17 @@ plugins:
 
 Supply the recording ID, brokers, topic and a persistent local SQLite file.
 Here the state file holds the recording cursor in place of the ordinary
-event cursor. Use `recording-tls: true` for a TLS broker. A Go application can
-use `chainsync.KafkaPublisher(client, topic)` as the publish callback with its
-own authenticated franz-go client.
+event cursor. Use `recording-tls: true` for a TLS broker.
+
+For [Amazon MSK IAM](kafka.md#amazon-msk-iam), supply the IAM bootstrap
+brokers and enable both `recording-tls: true` and `recording-msk-iam: true`.
+The CLI flags are `--input-chainsync-recording-tls` and
+`--input-chainsync-recording-msk-iam`. Both default to off. If authentication
+fails with a record pending, restore access and restart with the same state
+file, recording ID and topic. The recorder retries the saved bytes first.
+
+A Go application using `chainsync.KafkaPublisher(client, topic)` configures
+authentication on its own franz-go client.
 
 The plugin limits each uncompressed producer batch to 16 MiB by default.
 Set `recording-batch-max-bytes` (512 to 104857600) to fit the full block,
