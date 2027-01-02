@@ -146,6 +146,10 @@ func TestFactoryRejectsInvalidConfiguration(t *testing.T) {
 		{map[string]any{"topic": ""}, "topic"},
 		{map[string]any{"username": "user"}, "password"},
 		{map[string]any{"username": "user", "password": "secret"}, "tls"},
+		{map[string]any{"msk-iam": true}, "tls must be enabled for MSK IAM"},
+		{map[string]any{"msk-iam": true, "tls": true, "username": "user"}, "msk-iam cannot be combined"},
+		{map[string]any{"msk-iam": true, "tls": true, "password": "secret"}, "msk-iam cannot be combined"},
+		{map[string]any{"msk-iam": true, "tls": true, "username": "user", "password": "secret"}, "msk-iam cannot be combined"},
 		{map[string]any{"event-types": "unknown"}, "event type"},
 		{map[string]any{"event-types": ""}, "event-types"},
 	} {
@@ -156,4 +160,12 @@ func TestFactoryRejectsInvalidConfiguration(t *testing.T) {
 			require.NotContains(t, err.Error(), "secret")
 		}
 	}
+}
+
+func TestKafkaOutputMSKIAMConfiguration(t *testing.T) {
+	t.Setenv("AWS_MAX_ATTEMPTS", "invalid")
+	out, err := plugin.GetPlugin(plugin.PluginTypeOutput, "kafka", map[string]any{"msk-iam": true, "tls": true})
+	require.NoError(t, err)
+	require.ErrorContains(t, out.StartContext(t.Context()), "load AWS configuration")
+	require.NoError(t, out.Stop())
 }

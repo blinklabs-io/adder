@@ -18,6 +18,7 @@ import (
 	"github.com/blinklabs-io/adder/output/embedded"
 	"github.com/blinklabs-io/adder/pipeline"
 	"github.com/blinklabs-io/adder/plugin"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -300,4 +301,26 @@ func TestKafkaInputOptions(t *testing.T) {
 	require.NoError(t, err)
 	require.ErrorContains(t, in.StartContext(t.Context()), "delivery handler")
 	require.NoError(t, in.Stop())
+}
+
+func TestKafkaInputMSKIAMFlags(t *testing.T) {
+	flags := pflag.NewFlagSet("adder", pflag.ContinueOnError)
+	require.NoError(t, plugin.PopulateCmdlineOptions(flags))
+	require.NoError(t, flags.Parse([]string{
+		"--input-kafka-group=reports", "--input-kafka-msk-iam",
+		"--input-kafka-recording-id=feed", "--input-kafka-state-path=reports.sqlite",
+	}))
+	newInput := func() (plugin.ManagedPlugin, error) {
+		cfg, err := plugin.ResolveConfig(nil, flags, func(string) (string, bool) { return "", false })
+		require.NoError(t, err)
+		return cfg.New(plugin.PluginTypeInput, "kafka")
+	}
+	_, err := newInput()
+	require.ErrorContains(t, err, "tls must be enabled for MSK IAM")
+	require.NoError(t, flags.Set("input-kafka-tls", "true"))
+	_, err = newInput()
+	require.NoError(t, err)
+	require.NoError(t, flags.Set("input-kafka-password", "secret"))
+	_, err = newInput()
+	require.ErrorContains(t, err, "msk-iam cannot be combined")
 }

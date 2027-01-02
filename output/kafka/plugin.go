@@ -22,6 +22,7 @@ func init() {
 			{Name: "username", Type: plugin.PluginOptionTypeString, Description: "optional SASL PLAIN username", DefaultValue: ""},
 			{Name: "password", Type: plugin.PluginOptionTypeString, Description: "optional SASL PLAIN password", DefaultValue: ""},
 			{Name: "tls", Type: plugin.PluginOptionTypeBool, Description: "use TLS for broker connections", DefaultValue: false},
+			{Name: "msk-iam", Type: plugin.PluginOptionTypeBool, Description: "use Amazon MSK IAM with the default AWS credential chain (requires TLS)", DefaultValue: false},
 			{Name: "event-types", Type: plugin.PluginOptionTypeString, Description: "comma-separated event types", DefaultValue: "blocks,rollbacks,governance"},
 		},
 	})
@@ -41,7 +42,11 @@ func newFromOptions(v plugin.Options) (plugin.ManagedPlugin, error) {
 	if len(selected) == 0 {
 		return nil, errors.New("event-types must name at least one supported type")
 	}
-	o := New(WithBrokers(brokers...), WithTopic(v.String("topic")), WithCredentials(username, password), WithTLS(v.Bool("tls")), WithEventTypes(selected))
+	o := New(
+		WithBrokers(brokers...), WithTopic(v.String("topic")),
+		WithCredentials(username, password), WithTLS(v.Bool("tls")),
+		WithMSKIAM(v.Bool("msk-iam")), WithEventTypes(selected),
+	)
 	if err := o.validate(); err != nil {
 		return nil, err
 	}

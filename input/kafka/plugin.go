@@ -17,6 +17,7 @@ func init() {
 				Replay:  replay,
 				Brokers: plugin.SplitAndTrim(v.String("brokers")), Topic: v.String("topic"), Group: v.String("group"),
 				Username: v.String("username"), Password: v.String("password"), TLS: v.Bool("tls"),
+				MSKIAM: v.Bool("msk-iam"),
 			})
 		},
 		Options: []plugin.PluginOption{
@@ -28,6 +29,7 @@ func init() {
 			{Name: "recording-id", Type: plugin.PluginOptionTypeString, Description: "ChainSync recording to replay instead of published events", DefaultValue: ""},
 			{Name: "state-path", Type: plugin.PluginOptionTypeString, Description: "SQLite checkpoint file for this replay worker", DefaultValue: ""},
 			{Name: "tls", Type: plugin.PluginOptionTypeBool, Description: "use TLS for broker connections", DefaultValue: false},
+			{Name: "msk-iam", Type: plugin.PluginOptionTypeBool, Description: "use Amazon MSK IAM with the default AWS credential chain (requires TLS)", DefaultValue: false},
 		},
 	})
 }
