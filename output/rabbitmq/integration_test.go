@@ -4,6 +4,7 @@ package rabbitmq
 
 import (
 	"context"
+	"crypto/rand"
 	"os"
 	"testing"
 	"time"
@@ -25,9 +26,13 @@ func TestRabbitMQBrokerContract(t *testing.T) {
 	ch, err := conn.Channel()
 	require.NoError(t, err)
 	defer ch.Close()
-	queue, err := ch.QueueDeclare("", true, false, false, false, nil)
+	queue, err := ch.QueueDeclare("adder-output-"+rand.Text(), true, false, false, false, amqp.Table{"x-expires": int32(120000)})
 	require.NoError(t, err)
-	defer ch.QueueDelete(queue.Name, false, false, false)
+	defer func() {
+		if _, err := ch.QueueDelete(queue.Name, false, false, false); err != nil {
+			t.Errorf("delete test queue: %v", err)
+		}
+	}()
 	r := New(WithURL(broker), WithRoutingKey(queue.Name))
 	require.NoError(t, r.connect(context.Background()))
 	defer r.close()
@@ -40,6 +45,6 @@ func TestRabbitMQBrokerContract(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, amqp.Persistent, delivery.DeliveryMode)
 	require.Contains(t, string(delivery.Body), "input.rollback")
-	r.routingKey = "adder-unbound-" + time.Now().Format("20060102150405.000000000")
+	r.routingKey = queue.Name + "-unbound"
 	require.ErrorContains(t, r.publish(ctx, evt), "unroutable")
 }
