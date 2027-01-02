@@ -5,12 +5,12 @@ package chainsync
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/blinklabs-io/adder/internal/kafkaconfig"
 	"github.com/blinklabs-io/adder/plugin"
 	"github.com/blinklabs-io/adder/state"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -56,15 +56,18 @@ type kafkaRecording struct {
 	brokers         []string
 	topic, id, path string
 	batchBytes      int32
-	tls             bool
+	auth            kafkaconfig.Auth
 	client          *kgo.Client
 }
 
 func recordingOptions(values plugin.Options) (*kafkaRecording, error) {
 	id, topic, addresses := values.String("recording-id"), values.String("recording-topic"), values.String("recording-brokers")
-	useTLS := values.Bool("recording-tls")
+	auth := kafkaconfig.Auth{
+		TLS:    values.Bool("recording-tls"),
+		MSKIAM: values.Bool("recording-msk-iam"),
+	}
 	batchBytes := values.Int("recording-batch-max-bytes")
-	if id == "" && topic == "" && addresses == "" && !useTLS && batchBytes == defaultRecordingBatchBytes {
+	if id == "" && topic == "" && addresses == "" && !auth.TLS && !auth.MSKIAM && batchBytes == defaultRecordingBatchBytes {
 		return nil, nil
 	}
 	// Respect franz-go's minimum batch and default broker write limits.
@@ -75,13 +78,8 @@ func recordingOptions(values plugin.Options) (*kafkaRecording, error) {
 	if strings.TrimSpace(id) == "" || len(brokers) == 0 || topic == "" {
 		return nil, errors.New("recording-id, recording-topic and recording-brokers must be set together")
 	}
-	if len(topic) > 249 || topic == "." || topic == ".." || strings.Trim(topic, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") != "" {
-		return nil, errors.New("invalid recording-topic")
-	}
-	for _, broker := range brokers {
-		if err := plugin.ValidateHostPort(broker); err != nil {
-			return nil, fmt.Errorf("recording-brokers: %w", err)
-		}
+	if err := auth.Validate(brokers, topic); err != nil {
+		return nil, fmt.Errorf("recording-%w", err)
 	}
 	path := values.String("state-path")
 	if strings.TrimSpace(path) == "" || path == ":memory:" || strings.HasPrefix(path, "file:") || strings.Contains(path, "?") {
@@ -92,23 +90,23 @@ func recordingOptions(values plugin.Options) (*kafkaRecording, error) {
 	}
 	return &kafkaRecording{
 		brokers: brokers, topic: topic, id: id, path: path,
-		batchBytes: int32(batchBytes), tls: useTLS,
+		batchBytes: int32(batchBytes), auth: auth,
 	}, nil
 }
 
 func (cfg *kafkaRecording) open(ctx context.Context) (*Recorder, error) {
-	opts := []kgo.Opt{
+	opts, err := cfg.auth.Options(ctx, cfg.brokers)
+	if err != nil {
+		return nil, fmt.Errorf("configure recording producer: %w", err)
+	}
+	opts = append(opts,
 		kgo.WithContext(ctx),
-		kgo.SeedBrokers(cfg.brokers...),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
 		kgo.ProducerBatchMaxBytes(cfg.batchBytes),
 		kgo.RecordPartitioner(kgo.ManualPartitioner()),
 		kgo.AllowIdempotentProduceCancellation(),
 		kgo.RecordDeliveryTimeout(recordingTimeout),
-	}
-	if cfg.tls {
-		opts = append(opts, kgo.DialTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12}))
-	}
+	)
 	client, err := kgo.NewClient(opts...)
 	if err != nil {
 		return nil, fmt.Errorf("configure recording producer: %w", err)
@@ -118,13 +116,36 @@ func (cfg *kafkaRecording) open(ctx context.Context) (*Recorder, error) {
 		client.Close()
 		return nil, fmt.Errorf("recording state-path: %w", err)
 	}
-	recorder, err := NewRecorder(store, cfg.id, KafkaPublisher(client, cfg.topic))
+	recorder, err := NewRecorder(store, cfg.id, cfg.publisher(client))
 	if err != nil {
 		client.Close()
 		return nil, errors.Join(err, store.Close())
 	}
 	cfg.client = client
 	return recorder, nil
+}
+
+func (cfg *kafkaRecording) publisher(client *kgo.Client) func(context.Context, []byte) error {
+	send := KafkaPublisher(client, cfg.topic)
+	if !cfg.auth.MSKIAM {
+		return send
+	}
+	// The recorder serializes writes and saves the pending bytes before this
+	// first call. Ping here so a denied handshake surfaces before metadata
+	// retries can turn it into a generic delivery timeout.
+	connected := false
+	return func(ctx context.Context, raw []byte) error {
+		if !connected {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, recordingTimeout)
+			defer cancel()
+			if err := client.Ping(ctx); err != nil {
+				return fmt.Errorf("connect MSK recording producer: %w", err)
+			}
+			connected = true
+		}
+		return send(ctx, raw)
+	}
 }
 
 func (c *ChainSync) closeRecording() error {

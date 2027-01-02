@@ -178,6 +178,23 @@ func createRecordingTopic(t *testing.T, brokers []string, topic string) {
 	})
 }
 
+func TestMSKRecordingConfiguration(t *testing.T) {
+	cfg := map[string]any{"recording-msk-iam": true}
+	_, err := plugin.GetPlugin(plugin.PluginTypeInput, "chainsync", cfg)
+	require.ErrorContains(t, err, "recording-id, recording-topic and recording-brokers")
+
+	cfg["recording-id"] = "feed"
+	cfg["recording-topic"] = "operations"
+	cfg["recording-brokers"] = "127.0.0.1:9098"
+	cfg["state-path"] = filepath.Join(t.TempDir(), "feed.sqlite")
+	_, err = plugin.GetPlugin(plugin.PluginTypeInput, "chainsync", cfg)
+	require.ErrorContains(t, err, "recording-tls must be enabled for MSK IAM")
+
+	cfg["recording-tls"] = true
+	_, err = plugin.GetPlugin(plugin.PluginTypeInput, "chainsync", cfg)
+	require.NoError(t, err)
+}
+
 func TestKafkaRecordingConfiguration(t *testing.T) {
 	config := map[string]any{
 		"recording-id":      "feed",
@@ -215,7 +232,8 @@ func TestKafkaRecordingConfiguration(t *testing.T) {
 	c := mustConfiguredPlugin(t, config).(*ChainSync)
 	require.Nil(t, c.stateStore)
 	require.NotNil(t, c.kafkaRecording)
-	require.True(t, c.kafkaRecording.tls)
+	require.True(t, c.kafkaRecording.auth.TLS)
+	require.False(t, c.kafkaRecording.auth.MSKIAM)
 	require.Equal(t, int32(16<<20), c.kafkaRecording.batchBytes)
 	for _, size := range []int{512, 100 << 20} {
 		cfg := maps.Clone(config)

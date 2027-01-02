@@ -32,6 +32,17 @@ import (
 // Node serves local node-to-client ChainSync and LocalTxMonitor sessions.
 func Node(t *testing.T) string {
 	t.Helper()
+	return node(t, false)
+}
+
+// NodeWithRollback serves one rollback to the origin after intersection.
+func NodeWithRollback(t *testing.T) string {
+	t.Helper()
+	return node(t, true)
+}
+
+func node(t *testing.T, rollback bool) string {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -48,6 +59,7 @@ func Node(t *testing.T) string {
 				defer raw.Close()
 				stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
 				defer stop()
+				offerRollback := rollback
 				chainSyncConfig, err := chainsync.NewConfig(
 					chainsync.WithFindIntersectFunc(func(
 						_ chainsync.CallbackContext, points []common.Point,
@@ -60,6 +72,10 @@ func Node(t *testing.T) string {
 					}),
 					chainsync.WithRequestNextFunc(
 						func(c chainsync.CallbackContext) error {
+							if offerRollback {
+								offerRollback = false
+								return c.Server.RollBackward(common.Point{}, chainsync.Tip{})
+							}
 							return c.Server.AwaitReply()
 						},
 					),
